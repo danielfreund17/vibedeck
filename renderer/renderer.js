@@ -25,6 +25,24 @@ import {
   normalizeSessionWork,
   workListRows,
 } from './work.js';
+import {
+  ATTENTION_TIMING,
+  agentStateFromTitle,
+  attentionQueue,
+  attentionText,
+  clearAttention,
+  createNotificationScanner,
+  createTabActivity,
+  flagAttention,
+  isUrgent,
+  noteAgentState,
+  noteOutput,
+  noteShellPrompt,
+  noteWorkStates,
+  resetTabActivity,
+  scanNotifications,
+  settleOutput,
+} from './attention.js';
 
 // VibeDeck renderer. Owns the scope -> session model, renders the two-axis UI,
 // and lazily attaches an xterm <-> pty <-> shell pipe per session on demand.
@@ -43,6 +61,11 @@ let tagFilter = null; // show only tabs carrying this tag (not persisted)
 let liveSlugs = new Set(); // sessions with a shell open right now (none, at launch)
 const busySessionIds = new Set(); // sessions that emitted output recently
 const busyTimers = new Map(); // sessionId -> timer that settles the activity dot
+// "Needs attention" per tab (see attention.js). In memory only: shells don't
+// survive a restart, so neither does anything they flagged.
+const tabActivity = new Map(); // sessionId -> activity record
+const settleTimers = new Map(); // sessionId -> timer that ends an unwatched output burst
+let reviewTimer = null; // marks the shown tab reviewed after a short dwell
 // Work items (see work.js). Refs live on each session; their status comes from
 // the main process (work-tracker.js).
 let workTickets = {}; // "<tracker>:<id>" -> { label, url, title, state, prs, done, error }
@@ -117,6 +140,9 @@ function parseAutoTitle(raw) {
     metadata = decodeTitleMetadata(metaMatch[1]);
     t = t.slice(0, metaMatch.index).trim();
   }
+  // Claude Code's spinner glyph says whether it's working; keep it out of the name.
+  const agent = agentStateFromTitle(t, metadata);
+  t = agent.title.trim();
 
   if (hostname && t === hostname) return null; // bare hostname, not a real title
   if (/^-?(zsh|bash|sh|fish|dash|tcsh|ksh)$/i.test(t)) return null; // idle shell
@@ -126,7 +152,7 @@ function parseAutoTitle(raw) {
   const source = metadata || agentMatch ? 'agent' : 'terminal';
   const name = (metadata?.title || (agentMatch ? agentMatch[2] : t)).trim();
   if (!name) return null;
-  return { name: name.length > 120 ? name.slice(0, 119) + '…' : name, source, metadata };
+  return { name: name.length > 120 ? name.slice(0, 119) + '…' : name, source, metadata, agentState: agent.state };
 }
 
 function isManualName(session) {
@@ -136,6 +162,11 @@ function isManualName(session) {
 function applyAutoTitle(session, rawTitle) {
   const parsed = parseAutoTitle(rawTitle);
   if (!parsed) return;
+
+  if (parsed.agentState) {
+    const kind = noteAgentState(activityFor(session.id), parsed.agentState);
+    if (kind) raiseAttention(session.id, kind);
+  }
 
   if (parsed.metadata?.cwd && parsed.metadata.cwd !== session.cwd) {
     session.cwd = parsed.metadata.cwd; // where the agent runs (used by snapshots)
@@ -574,6 +605,7 @@ function scheduleWorkSync() {
 }
 
 function renderWork() {
+  checkWorkChanges();
   renderSidebar();
   renderStatusbar();
 }
@@ -909,6 +941,20 @@ async function openPalette() {
 function commandItems() {
   return [
     {
+      label: 'Go to Next Tab Needing Attention',
+      detail: 'Jump to the tab that has waited longest for a look (⌘J)',
+      keywords: 'attention unread review next jump changed finished waiting notification highlight',
+      enabled: attentionQueue(state.repos, tabActivity).length > 0,
+      run: () => goToNextAttention(),
+    },
+    {
+      label: 'Mark All Tabs as Reviewed',
+      detail: 'Clear every “needs attention” highlight',
+      keywords: 'attention unread review clear mark all read reset highlight',
+      enabled: attentionQueue(state.repos, tabActivity).length > 0,
+      run: () => markAllReviewed(),
+    },
+    {
       label: 'Rename Current Tab…',
       detail: 'Rename the selected vertical tab',
       keywords: 'rename tab session name title current active',
@@ -1119,7 +1165,10 @@ async function removeRepo(repoId) {
   if (!repo) return;
   const ok = confirm(`Remove scope "${repo.name}" and kill its ${repo.sessions.length} session(s)?`);
   if (!ok) return;
-  for (const s of repo.sessions) await destroySession(s, true);
+  for (const s of repo.sessions) {
+    await destroySession(s, true);
+    forgetActivity(s.id);
+  }
   state.repos = state.repos.filter((r) => r.id !== repoId);
   delete state.activeSessionByRepo[repoId];
   if (state.activeRepoId === repoId) state.activeRepoId = state.repos[0]?.id || null;
@@ -1167,6 +1216,7 @@ async function removeSession(repoId, sessionId) {
   const session = repo?.sessions.find((s) => s.id === sessionId);
   if (!session) return;
   await destroySession(session, true);
+  forgetActivity(sessionId);
   repo.sessions = repo.sessions.filter((s) => s.id !== sessionId);
   if (activeSessionId(repoId) === sessionId) {
     state.activeSessionByRepo[repoId] = repo.sessions[repo.sessions.length - 1]?.id || null;
@@ -1239,6 +1289,109 @@ function markSessionBusy(sessionId) {
       updateSessionActivityDot(sessionId);
     }, 1800)
   );
+}
+
+// ---------- attention ("something changed here — go look") ----------
+function activityFor(sessionId) {
+  let rec = tabActivity.get(sessionId);
+  if (!rec) {
+    rec = createTabActivity(Date.now());
+    tabActivity.set(sessionId, rec);
+  }
+  return rec;
+}
+
+// The user is looking at this tab right now: it's the shown tab and the window has focus.
+function isViewing(sessionId) {
+  const repo = activeRepo();
+  return Boolean(repo && activeSessionId(repo.id) === sessionId && document.hasFocus() && !document.hidden);
+}
+
+function raiseAttention(sessionId, kind, detail = '') {
+  if (isViewing(sessionId) || !findSession(sessionId)) return;
+  if (flagAttention(activityFor(sessionId), kind, detail, Date.now())) renderAttention();
+}
+
+function renderAttention() {
+  renderTopbar();
+  renderSidebar();
+  api.setAttentionCount(attentionQueue(state.repos, tabActivity).length);
+}
+
+function markReviewed(sessionId) {
+  const rec = tabActivity.get(sessionId);
+  if (rec && clearAttention(rec)) renderAttention();
+}
+
+// Showing a tab for a moment counts as reviewing it — flicking past it with
+// ⌘⇧\ doesn't. Re-armed on every render, window focus and selection change.
+function scheduleReview() {
+  clearTimeout(reviewTimer);
+  reviewTimer = null;
+  const repo = activeRepo();
+  const sid = repo ? activeSessionId(repo.id) : null;
+  if (!sid || !tabActivity.get(sid)?.attention || !isViewing(sid)) return;
+  reviewTimer = setTimeout(() => {
+    reviewTimer = null;
+    if (isViewing(sid)) markReviewed(sid);
+  }, ATTENTION_TIMING.reviewDwellMs);
+}
+
+// Output from a tab: bells/notifications, and bursts that go quiet while nobody watches.
+function trackOutputAttention(sessionId, entry, data) {
+  if (scanNotifications(entry.notify, data)) raiseAttention(sessionId, 'bell');
+  const rec = activityFor(sessionId);
+  noteOutput(rec, Date.now(), isViewing(sessionId));
+  clearTimeout(settleTimers.get(sessionId));
+  settleTimers.delete(sessionId);
+  if (rec.burstStart === null) return;
+  settleTimers.set(
+    sessionId,
+    setTimeout(() => {
+      settleTimers.delete(sessionId);
+      const kind = settleOutput(rec);
+      if (kind) raiseAttention(sessionId, kind);
+    }, ATTENTION_TIMING.settleMs)
+  );
+}
+
+// PR / ticket states moved (CI failed, merged, review came in, …).
+function checkWorkChanges() {
+  for (const repo of state.repos || []) {
+    for (const session of repo.sessions) {
+      const detail = noteWorkStates(activityFor(session.id), sessionWorkItems(session));
+      if (detail) raiseAttention(session.id, 'work', detail);
+    }
+  }
+}
+
+function forgetActivity(sessionId) {
+  clearTimeout(settleTimers.get(sessionId));
+  settleTimers.delete(sessionId);
+  if (tabActivity.delete(sessionId)) api.setAttentionCount(attentionQueue(state.repos, tabActivity).length);
+}
+
+function attentionTooltip(attention) {
+  const mins = Math.round((Date.now() - attention.at) / 60000);
+  const ago = mins < 1 ? 'just now' : mins < 60 ? `${mins} min ago` : `${Math.round(mins / 60)} h ago`;
+  return `Needs a look — ${attentionText(attention)} (${ago})`;
+}
+
+function goToNextAttention() {
+  const current = activeSessionRecord()?.session.id;
+  const next = attentionQueue(state.repos, tabActivity).find((entry) => entry.session.id !== current);
+  if (!next) {
+    toast(current && tabActivity.get(current)?.attention ? 'Nothing else needs your attention.' : 'Nothing needs your attention.');
+    return;
+  }
+  if (tagFilter && !hasTag(next.session.tags, tagFilter)) tagFilter = null; // don't jump to a hidden tab
+  selectSession(next.repo.id, next.session.id);
+}
+
+function markAllReviewed() {
+  let changed = false;
+  for (const rec of tabActivity.values()) changed = clearAttention(rec) || changed;
+  if (changed) renderAttention();
 }
 
 function moveSession(repoId, draggedSessionId, targetSessionId, placeAfterTarget) {
@@ -1345,15 +1498,22 @@ async function startTerminal(repo, session, { background = false } = {}) {
     kittyStack: [], // kitty keyboard-protocol flags the running app has pushed
     kbTail: '', // carry an incomplete trailing escape across data chunks
     oscTail: '', // carry an incomplete OSC 7 cwd sequence across data chunks
+    notify: createNotificationScanner(), // finds bells / notification escapes in the output
   };
   terminals.set(session.id, entry);
   ptyToSession.set(ptyId, session.id);
   liveSlugs.add(session.slug);
+  resetTabActivity(activityFor(session.id), Date.now());
 
   // Let ⌘ shortcuts reach the app instead of being consumed by xterm.
   term.attachCustomKeyEventHandler((e) => !e.metaKey);
 
-  term.onData((data) => api.writeSession(ptyId, data));
+  term.onData((data) => {
+    api.writeSession(ptyId, data);
+    // Typing into a flagged tab is the clearest "I'm on it". (xterm also answers
+    // terminal queries through onData, so only count it while the tab is shown.)
+    if (tabActivity.get(session.id)?.attention && isViewing(session.id)) markReviewed(session.id);
+  });
   term.onResize(({ cols, rows }) => api.resizeSession(ptyId, cols, rows));
   term.onTitleChange((title) => applyAutoTitle(session, title));
 
@@ -1595,6 +1755,7 @@ function render() {
   renderSidebar();
   renderStatusbar();
   mountActive();
+  scheduleReview();
 }
 
 function renderTopbar() {
@@ -1619,7 +1780,16 @@ function renderTopbar() {
       removeRepo(repo.id);
     };
 
-    chip.append(label, x);
+    chip.append(label);
+    const flagged = repo.sessions.map((s) => tabActivity.get(s.id)?.attention).filter(Boolean);
+    if (flagged.length) {
+      const badge = document.createElement('span');
+      badge.className = 'chip-badge' + (flagged.some(isUrgent) ? ' urgent' : '');
+      badge.textContent = String(flagged.length);
+      badge.title = `${pluralize(flagged.length, 'tab')} here need${flagged.length === 1 ? 's' : ''} a look`;
+      chip.appendChild(badge);
+    }
+    chip.appendChild(x);
     el.topbar.appendChild(chip);
   }
 
@@ -1674,8 +1844,13 @@ function renderSidebar() {
   }
 
   for (const s of visibleSessions(repo)) {
+    const attention = tabActivity.get(s.id)?.attention || null;
     const item = document.createElement('div');
-    item.className = 'session' + (s.id === activeSid ? ' active' : '');
+    item.className =
+      'session' +
+      (s.id === activeSid ? ' active' : '') +
+      (attention ? ' attention' : '') +
+      (isUrgent(attention) ? ' attention-urgent' : '');
     item.dataset.sid = s.id;
     item.draggable = true;
 
@@ -1717,7 +1892,7 @@ function renderSidebar() {
     name.className = 'session-name';
     name.dataset.sid = s.id;
     name.textContent = s.name;
-    name.title = `${sessionTitle(s)}\ncwd: ${prettyPath(s.cwd || repo.cwd)}`;
+    name.title = `${sessionTitle(s)}\ncwd: ${prettyPath(s.cwd || repo.cwd)}${attention ? `\n${attentionTooltip(attention)}` : ''}`;
 
     const meta = document.createElement('div');
     meta.className = 'session-meta';
@@ -1737,7 +1912,14 @@ function renderSidebar() {
       removeSession(repo.id, s.id);
     };
 
-    item.append(dot, content, x);
+    if (attention) {
+      const badge = document.createElement('span');
+      badge.className = 'attention-badge' + (isUrgent(attention) ? ' urgent' : '');
+      badge.title = attentionTooltip(attention);
+      item.append(dot, content, badge, x);
+    } else {
+      item.append(dot, content, x);
+    }
     list.appendChild(item);
   }
   el.sidebar.appendChild(list);
@@ -1873,10 +2055,15 @@ function trackSessionCwd(entry, data, sessionId) {
   const re = /\x1b\]7;([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
   let match;
   let latestCwd = null;
+  let sawPrompt = false;
   while ((match = re.exec(buf))) {
+    sawPrompt = true;
     const cwd = parseOsc7Cwd(match[1]);
     if (cwd && cwd.startsWith('/')) latestCwd = cwd;
   }
+  // Our shell hook reports the cwd at every prompt, so a report also means
+  // whatever agent ran in the tab has exited back to the shell.
+  if (sawPrompt) noteShellPrompt(activityFor(sessionId));
 
   const lastStart = buf.lastIndexOf('\x1b]7;');
   const lastBel = buf.lastIndexOf('\x07');
@@ -1916,7 +2103,11 @@ function trackKittyKeyboard(entry, data) {
 }
 
 window.addEventListener('resize', fitActive);
-window.addEventListener('focus', () => refreshWork());
+window.addEventListener('focus', () => {
+  refreshWork();
+  scheduleReview(); // coming back to a flagged tab counts as looking at it
+});
+document.addEventListener('visibilitychange', scheduleReview);
 
 // Draggable divider: resize the sidebar, persist the width, refit live.
 function applySidebarWidth() {
@@ -1974,6 +2165,7 @@ async function init() {
     const entry = sessionId && terminals.get(sessionId);
     if (!entry) return;
     markSessionBusy(sessionId);
+    trackOutputAttention(sessionId, entry, data); // flag tabs that change while you're elsewhere
     trackSessionCwd(entry, data, sessionId); // follow the shell's actual cwd/worktree
     trackKittyKeyboard(entry, data); // watch the app's keyboard-protocol negotiation
     // Follow the tail: if the user is already at the bottom, keep them there after
@@ -2009,6 +2201,7 @@ async function init() {
     else if (action === 'snapshot-restore-latest') restoreLatestSnapshot();
     else if (action === 'palette') openPalette();
     else if (action === 'command-palette') openCommandPalette();
+    else if (action === 'next-attention') goToNextAttention();
     else if (action === 'new-session') {
       if (repo) addSession(repo.id);
     } else if (action === 'close-session') {
@@ -2073,6 +2266,7 @@ async function init() {
     /* non-fatal: chips fill in as updates arrive */
   }
   scheduleWorkSync();
+  checkWorkChanges(); // baseline PR / ticket states: only later changes flag a tab
   applySidebarWidth();
   initResizer();
   render();

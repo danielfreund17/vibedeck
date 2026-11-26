@@ -9,6 +9,8 @@
   --accent: #6d8cff;
   --danger: #ff6b6b;
   --live: #3ddc84;
+  --attention: #f5b942;
+  --attention-urgent: #ff8a4c;
 }
 
 * {
@@ -137,6 +139,56 @@ body {
 .session.active {
   background: var(--bg-active);
   color: var(--fg);
+}
+/* Something changed here while you were elsewhere (renderer/attention.js). */
+.session.attention {
+  color: var(--fg);
+  background: rgba(245, 185, 66, 0.08);
+  box-shadow: inset 3px 0 0 var(--attention);
+}
+.session.attention.active {
+  background: rgba(245, 185, 66, 0.14);
+}
+.session.attention-urgent {
+  background: rgba(255, 138, 76, 0.1);
+  box-shadow: inset 3px 0 0 var(--attention-urgent);
+}
+.session.attention .session-name {
+  font-weight: 600;
+}
+.attention-badge {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--attention);
+  box-shadow: 0 0 0 3px rgba(245, 185, 66, 0.18);
+}
+.attention-badge.urgent {
+  background: var(--attention-urgent);
+  box-shadow: 0 0 0 3px rgba(255, 138, 76, 0.22);
+  animation: attention-pulse 1.6s ease-in-out infinite;
+}
+@keyframes attention-pulse {
+  50% {
+    box-shadow: 0 0 0 5px rgba(255, 138, 76, 0.06);
+  }
+}
+.chip-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--attention);
+  color: #1a1408;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+.chip-badge.urgent {
+  background: var(--attention-urgent);
 }
 .session.dragging {
   cursor: grabbing;

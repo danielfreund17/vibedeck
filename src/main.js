@@ -157,6 +157,7 @@ function createWindow() {
       if (k === 'p') action = 'palette';
       else if (k === 't') action = 'new-session';
       else if (k === 'w') action = 'close-session';
+      else if (k === 'j') action = 'next-attention';
       else if (/^[1-9]$/.test(input.key)) action = `session:${input.key}`;
     }
     if (action) {
@@ -265,6 +266,7 @@ function buildMenu() {
         item('Next Scope', 'Cmd+Shift+]', 'next-scope'),
         item('Previous Session', "Cmd+Shift+'", 'prev-session'),
         item('Next Session', 'Cmd+Shift+\\', 'next-session'),
+        item('Next Tab Needing Attention', 'Cmd+J', 'next-attention'),
         { type: 'separator' },
         { label: 'Jump to Session', submenu: jump },
       ],
@@ -370,6 +372,12 @@ function startSessionUpdateWatcher() {
 
 // ---- app info ----
 ipcMain.handle('app:info', () => ({ hostname: os.hostname(), homedir: os.homedir() }));
+
+// Tabs waiting for a look (see renderer/attention.js) show as the Dock badge.
+ipcMain.on('attention:count', (_e, count) => {
+  const n = Number(count) || 0;
+  app.dock?.setBadge(n > 0 ? String(n) : '');
+});
 
 // ---- clipboard (xterm manages its own selection, so we copy/paste explicitly) ----
 ipcMain.handle('clipboard:write', (_e, text) => {

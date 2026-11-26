@@ -15,12 +15,28 @@ Each session is your login shell running on its own pty, wired straight to the t
 
 | | |
 |---|---|
+| 🔔 **Needs-attention highlight** | A tab lights up when something changes while you're elsewhere — its agent finished or is asking you something, a PR's CI failed — and resets once you look |
 | 🏷️ **Session tags** | Mark tabs `in progress`, `needs review`, `needs QA`, `blocked`, … or your own tags; filter the sidebar by tag |
 | 🔀 **PRs & tickets on every tab** | Each tab shows the PRs its agent opened (with live CI / review state) and the tickets it worked on |
 | 💾 **Agent session snapshots** | Remembers which pi / Claude Code conversation runs in which tab and brings them all back after a quit or reboot |
 | ⌨️ **Command palette** | ⌘⇧P for every action; ⌘P to fuzzy-find and open repos |
 | ✍️ **Auto-named tabs** | Tabs name themselves from the terminal title — with the pi extension, from the first meaningful prompt (double-click to rename) |
 | 🖼️ **Agent-friendly terminal** | ⇧⏎ newlines, paste an image as a file path, ⌘-click links, kitty keyboard protocol |
+
+## Needs attention
+
+With a dozen agents working in parallel, it's easy to forget which tab you owe a visit. VibeDeck highlights a tab when something changed in it **while you weren't looking**, and clears the highlight once you've looked — until the next change.
+
+- **What counts as a change**
+  - the agent **finished** (pi with the [companion extension](#install--run), Claude Code — read from its title spinner);
+  - the agent is **asking you something** — a question or confirmation dialog in pi (drawn louder, in orange);
+  - the tab **rang the bell** or sent a desktop notification (BEL, OSC 9 / 99 / 777 — e.g. Claude Code with its notification channel set to *Terminal Bell*);
+  - anything else (a build, a plain shell, an agent without state reporting) **streamed output for a few seconds and went quiet**;
+  - one of its **PRs or tickets changed state**: CI failed or passed, changes requested, approved, merged, closed.
+- **Where it shows:** a colored bar and dot on the tab (hover the dot for what happened and when), a count on the scope chip in the top bar (so you see flagged tabs in other scopes too), and the Dock badge.
+- **Reviewed = looked at it:** showing the tab for about a second with the window focused (flicking past with ⌘⇧\\ doesn't count), or typing into it.
+- **⌘J** — jump to the tab that has waited longest for a look. ⌘⇧P → **Mark All Tabs as Reviewed** clears everything.
+- Highlights live in memory only; they don't survive a restart (the shells don't either).
 
 ## Session tags
 
@@ -127,7 +143,7 @@ npm start
 
 Open a repo as a scope with `⌘P` (or the `+` in the top bar), or open any folder manually. Then add sessions with **+ New session** in the sidebar (or ⌘T).
 
-Optional: symlink the pi companion extension so pi sessions get auto-named tabs, snapshot support, and PR/ticket tracking:
+Optional: symlink the pi companion extension so pi sessions get auto-named tabs, snapshot support, PR/ticket tracking, and precise "finished / asking you" highlights:
 
 ```bash
 ln -s "$PWD/integrations/pi/vibedeck-session-title.ts" ~/.pi/agent/extensions/
