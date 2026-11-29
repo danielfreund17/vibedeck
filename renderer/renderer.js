@@ -1877,8 +1877,14 @@ function renderSidebar() {
     });
 
     const dot = document.createElement('span');
-    dot.className = 'dot' + (liveSlugs.has(s.slug) ? ' live' : '') + (busySessionIds.has(s.id) ? ' busy' : '');
+    dot.className =
+      'dot' +
+      (liveSlugs.has(s.slug) ? ' live' : '') +
+      (busySessionIds.has(s.id) ? ' busy' : '') +
+      (attention ? ' attention' : '') +
+      (isUrgent(attention) ? ' urgent' : '');
     dot.dataset.sid = s.id;
+    if (attention) dot.title = attentionTooltip(attention);
 
     const content = document.createElement('div');
     content.className = 'session-content';
@@ -1908,14 +1914,7 @@ function renderSidebar() {
       removeSession(repo.id, s.id);
     };
 
-    if (attention) {
-      const badge = document.createElement('span');
-      badge.className = 'attention-badge' + (isUrgent(attention) ? ' urgent' : '');
-      badge.title = attentionTooltip(attention);
-      item.append(dot, content, badge, x);
-    } else {
-      item.append(dot, content, x);
-    }
+    item.append(dot, content, x);
     list.appendChild(item);
   }
   el.sidebar.appendChild(list);
