@@ -29,11 +29,11 @@ With a dozen agents working in parallel, it's easy to forget which tab you owe a
 
 - **What counts as a change**
   - the agent **finished** (pi with the [companion extension](#install--run), Claude Code — read from its title spinner);
-  - the agent is **asking you something** — a question or confirmation dialog in pi (drawn louder, in orange);
+  - the agent is **asking you something** — a question or confirmation dialog in pi (orange dot);
   - the tab **rang the bell** or sent a desktop notification (BEL, OSC 9 / 99 / 777 — e.g. Claude Code with its notification channel set to *Terminal Bell*);
   - anything else (a build, a plain shell, an agent without state reporting) **streamed output for a few seconds and went quiet**;
   - one of its **PRs or tickets changed state**: CI failed or passed, changes requested, approved, merged, closed.
-- **Where it shows:** a colored bar and dot on the tab (hover the dot for what happened and when), a count on the scope chip in the top bar (so you see flagged tabs in other scopes too), and the Dock badge.
+- **Where it shows:** a yellow dot on the tab — orange when the agent is asking you something (hover it for what happened and when), a count on the scope chip in the top bar (so you see flagged tabs in other scopes too), and the Dock badge.
 - **Reviewed = looked at it:** showing the tab for about a second with the window focused (flicking past with ⌘⇧\\ doesn't count), or typing into it.
 - **⌘J** — jump to the tab that has waited longest for a look. ⌘⇧P → **Mark All Tabs as Reviewed** clears everything.
 - Highlights live in memory only; they don't survive a restart (the shells don't either).

@@ -1846,11 +1846,7 @@ function renderSidebar() {
   for (const s of visibleSessions(repo)) {
     const attention = tabActivity.get(s.id)?.attention || null;
     const item = document.createElement('div');
-    item.className =
-      'session' +
-      (s.id === activeSid ? ' active' : '') +
-      (attention ? ' attention' : '') +
-      (isUrgent(attention) ? ' attention-urgent' : '');
+    item.className = 'session' + (s.id === activeSid ? ' active' : '');
     item.dataset.sid = s.id;
     item.draggable = true;
 

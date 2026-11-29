@@ -140,22 +140,8 @@ body {
   background: var(--bg-active);
   color: var(--fg);
 }
-/* Something changed here while you were elsewhere (renderer/attention.js). */
-.session.attention {
-  color: var(--fg);
-  background: rgba(245, 185, 66, 0.08);
-  box-shadow: inset 3px 0 0 var(--attention);
-}
-.session.attention.active {
-  background: rgba(245, 185, 66, 0.14);
-}
-.session.attention-urgent {
-  background: rgba(255, 138, 76, 0.1);
-  box-shadow: inset 3px 0 0 var(--attention-urgent);
-}
-.session.attention .session-name {
-  font-weight: 600;
-}
+/* Something changed here while you were elsewhere (renderer/attention.js):
+   just a dot, so the highlighted row stays the one you're on. */
 .attention-badge {
   width: 8px;
   height: 8px;
