@@ -2,7 +2,8 @@
  * VibeDeck companion extension for pi.
  *
  * Emits contextual terminal titles plus hidden VibeDeck metadata so VibeDeck can
- * auto-name the vertical session tab and follow pi's current cwd after /resume.
+ * auto-name the vertical session tab, follow pi's current cwd after /resume, and
+ * flag the tab when pi finishes or asks you something while you're elsewhere.
  * Manual VibeDeck renames still win because VibeDeck treats user-provided tab
  * names as a hard override.
  */
@@ -104,16 +105,51 @@ function unregisterSession(): void {
   if (file) rmSync(file, { force: true });
 }
 
+// What pi is doing, for VibeDeck's "needs attention" highlight.
+type AgentState = 'idle' | 'working' | 'waiting';
+let agentState: AgentState = 'idle';
+let lastTitle: string | null = null;
+
 function emitVibeDeckTitle(ctx: ExtensionContext, title: string): void {
-  const metadata = encodeMetadata({ source: 'pi', cwd: ctx.cwd, title });
+  lastTitle = title;
+  const metadata = encodeMetadata({ source: 'pi', cwd: ctx.cwd, title, state: agentState });
   ctx.ui.setTitle(`pi · ${title} ⟦vd:${metadata}⟧`);
 }
 
 export default function (pi: ExtensionAPI) {
   let generated = false;
+  let running = false;
+
+  const setAgentState = (ctx: ExtensionContext, next: AgentState) => {
+    if (next === agentState) return;
+    agentState = next;
+    emitVibeDeckTitle(ctx, lastTitle || pi.getSessionName() || fallbackTitle(ctx));
+  };
+
+  pi.on('agent_start', async (_event, ctx) => {
+    running = true;
+    setAgentState(ctx, 'working');
+  });
+
+  // Final: no retry, compaction or queued message will follow.
+  pi.on('agent_settled', async (_event, ctx) => {
+    running = false;
+    setAgentState(ctx, 'idle');
+  });
+
+  // A question / confirmation dialog is waiting for you.
+  pi.on('ui_prompt_start', async (_event, ctx) => {
+    setAgentState(ctx, 'waiting');
+  });
+
+  pi.on('ui_prompt_end', async (_event, ctx) => {
+    setAgentState(ctx, running ? 'working' : 'idle');
+  });
 
   pi.on('session_start', async (_event, ctx) => {
     registerSession(ctx);
+    running = false;
+    agentState = 'idle';
     emitVibeDeckTitle(ctx, pi.getSessionName() || fallbackTitle(ctx));
   });
 

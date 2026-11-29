@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('api', {
   clipRead: () => ipcRenderer.invoke('clipboard:read'),
   clipReadImage: () => ipcRenderer.invoke('clipboard:readImage'),
   openExternalUrl: (url) => ipcRenderer.invoke('shell:openExternalUrl', url),
+  setAttentionCount: (n) => ipcRenderer.send('attention:count', n),
 
   saveSnapshot: () => ipcRenderer.invoke('snapshot:save'),
   listSnapshots: () => ipcRenderer.invoke('snapshot:list'),

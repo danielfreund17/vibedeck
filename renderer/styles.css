@@ -9,6 +9,8 @@
   --accent: #6d8cff;
   --danger: #ff6b6b;
   --live: #3ddc84;
+  --attention: #f5b942;
+  --attention-urgent: #ff8a4c;
 }
 
 * {
@@ -137,6 +139,22 @@ body {
 .session.active {
   background: var(--bg-active);
   color: var(--fg);
+}
+.chip-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--attention);
+  color: #1a1408;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+.chip-badge.urgent {
+  background: var(--attention-urgent);
 }
 .session.dragging {
   cursor: grabbing;
@@ -301,19 +319,44 @@ body {
   overflow: hidden;
 }
 .dot {
+  --dot-color: #444a58;
   position: relative;
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #444a58;
+  margin: 0 3px; /* sit centered in the spinner's 13px, so names don't shift */
+  background: var(--dot-color);
   flex-shrink: 0;
 }
 .dot.live {
-  background: var(--live);
+  --dot-color: var(--live);
+}
+/* Something changed here while you were elsewhere (renderer/attention.js):
+   the status dot turns yellow — orange when the agent is asking you something. */
+.dot.attention {
+  --dot-color: var(--attention);
+}
+.dot.attention.urgent {
+  --dot-color: var(--attention-urgent);
+}
+.dot.attention:not(.busy) {
+  width: 9px;
+  height: 9px;
+  margin: 0 2px;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--dot-color) 22%, transparent);
+}
+.dot.attention.urgent:not(.busy) {
+  animation: attention-pulse 1.6s ease-in-out infinite;
+}
+@keyframes attention-pulse {
+  50% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--dot-color) 6%, transparent);
+  }
 }
 .dot.busy {
   width: 13px;
   height: 13px;
+  margin: 0;
   background: transparent;
   animation: session-dot-spin 0.9s linear infinite;
 }
@@ -324,15 +367,15 @@ body {
   width: 4px;
   height: 4px;
   border-radius: 50%;
-  background: var(--live);
+  background: var(--dot-color);
 }
 .dot.busy::before {
   top: 0;
   left: 50%;
   transform: translateX(-50%);
   box-shadow:
-    -4px 8px 0 rgba(61, 220, 132, 0.55),
-    4px 8px 0 rgba(61, 220, 132, 0.8);
+    -4px 8px 0 color-mix(in srgb, var(--dot-color) 55%, transparent),
+    4px 8px 0 color-mix(in srgb, var(--dot-color) 80%, transparent);
 }
 .dot.busy::after {
   display: none;
