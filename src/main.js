@@ -10,6 +10,9 @@ const shell = require('./shell');
 const snap = require('./snapshot');
 const store = require('./snapshot-store');
 const { createWorkTracker } = require('./work-tracker');
+const orch = require('./orchestrator');
+const transcript = require('./transcript');
+const { createControlServer } = require('./control-server');
 
 // Keep dev (`npm start`) and the packaged .app pointed at the same state/config.
 // VIBEDECK_USER_DATA points a dev/test run at a throwaway state dir instead.
@@ -35,6 +38,18 @@ function agentRegistryDir() {
   return store.agentRegistryDir(userDataDir());
 }
 
+function agentInboxDir() {
+  return orch.agentInboxDir(userDataDir());
+}
+
+// Packaged builds unpack integrations/bin next to app.asar so vibedeck-ctl and
+// vibedeck-attach are directly executable on PATH inside every VibeDeck shell.
+function bundledBinDir() {
+  const base = app.getAppPath().replace(/app\.asar$/, 'app.asar.unpacked');
+  const dir = path.join(base, 'integrations', 'bin');
+  return fs.existsSync(dir) ? dir : null;
+}
+
 // Local, uncommitted configuration (ticket trackers): $VIBEDECK_CONFIG_DIR, else
 // the repo's gitignored local/ when run from source (`npm start`), else
 // <userData>/local for the installed app (install-app.sh symlinks it to the
@@ -48,8 +63,35 @@ function localConfigDir() {
 // ---- session work tracking (tickets + PRs per tab; see work-tracker.js) ----
 let workTracker = null;
 
+// ---- scope orchestrator control server (see control-server.js) ----
+let controlServer = null;
+let runtimeState = null;
+const pendingRendererRequests = new Map();
+
 function sendToRenderer(channel, payload) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
+}
+
+function getPtyBySlug(slug) {
+  for (const [ptyId, entry] of ptys.entries()) {
+    if (entry.slug === slug) return { ptyId, ...entry };
+  }
+  return null;
+}
+
+function requestRenderer(action, params = {}, timeoutMs = 15000) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return Promise.reject(new Error('VibeDeck window is not available'));
+  }
+  const id = crypto.randomUUID();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingRendererRequests.delete(id);
+      reject(new Error(`renderer did not respond to "${action}" within ${timeoutMs}ms`));
+    }, timeoutMs);
+    pendingRendererRequests.set(id, { resolve, reject, timer });
+    mainWindow.webContents.send('orchestrator:command', { id, action, params });
+  });
 }
 
 // ---- session snapshots (which agent conversation runs in which tab) ----
@@ -158,6 +200,7 @@ function createWindow() {
       else if (k === 't') action = 'new-session';
       else if (k === 'w') action = 'close-session';
       else if (k === 'j') action = 'next-attention';
+      else if (input.key === '0') action = 'orchestrator';
       else if (/^[1-9]$/.test(input.key)) action = `session:${input.key}`;
     }
     if (action) {
@@ -267,6 +310,7 @@ function buildMenu() {
         item('Previous Session', "Cmd+Shift+'", 'prev-session'),
         item('Next Session', 'Cmd+Shift+\\', 'next-session'),
         item('Next Tab Needing Attention', 'Cmd+J', 'next-attention'),
+        item('Orchestrator', 'Cmd+0', 'orchestrator'),
         { type: 'separator' },
         { label: 'Jump to Session', submenu: jump },
       ],
@@ -288,14 +332,32 @@ function buildMenu() {
 app.whenReady().then(() => {
   createWindow();
   buildMenu();
+  const extraBins = [bundledBinDir()].filter(Boolean);
   workTracker = createWorkTracker({
     configDir: localConfigDir(),
     registryDir: agentRegistryDir(),
     liveShells,
     send: sendToRenderer,
-    env: shell.toolEnv(),
+    env: shell.toolEnv(extraBins),
   });
   workTracker.start();
+  try {
+    orch.writeOrchestratorPromptFile(userDataDir(), localConfigDir());
+  } catch (error) {
+    console.error('[vibedeck] failed to write orchestrator prompt:', error);
+  }
+  controlServer = createControlServer({
+    socketPath: orch.controlSocketPath(userDataDir()),
+    configDir: localConfigDir(),
+    registryDir: agentRegistryDir(),
+    inboxDir: agentInboxDir(),
+    getRuntimeState: () => runtimeState || state.loadState(userDataDir()),
+    liveShells,
+    getPtyBySlug,
+    getWorkSnapshot: () => workTracker?.snapshot() || null,
+    requestRenderer,
+  });
+  controlServer.start().catch((error) => console.error('[vibedeck] control server failed:', error));
   startSessionUpdateWatcher();
   startDailySnapshots();
   app.on('activate', () => {
@@ -316,6 +378,12 @@ app.on('before-quit', () => {
   }
   if (dailySnapshotTimer) clearInterval(dailySnapshotTimer);
   workTracker?.stop();
+  controlServer?.stop();
+  for (const pending of pendingRendererRequests.values()) {
+    clearTimeout(pending.timer);
+    pending.reject(new Error('app quitting'));
+  }
+  pendingRendererRequests.clear();
   try {
     sessionUpdateWatcher?.close();
   } catch {
@@ -377,6 +445,35 @@ ipcMain.handle('app:info', () => ({ hostname: os.hostname(), homedir: os.homedir
 ipcMain.on('attention:count', (_e, count) => {
   const n = Number(count) || 0;
   app.dock?.setBadge(n > 0 ? String(n) : '');
+});
+
+// Renderer runtime mirror for the scope orchestrator control server.
+ipcMain.on('runtime:sync', (_e, snapshot) => {
+  runtimeState = snapshot || null;
+  controlServer?.notifyRuntimeChange('sync');
+});
+
+ipcMain.on('orchestrator:reply', (_e, { id, result }) => {
+  const pending = pendingRendererRequests.get(id);
+  if (!pending) return;
+  pendingRendererRequests.delete(id);
+  clearTimeout(pending.timer);
+  if (result?.error) pending.reject(new Error(result.error));
+  else pending.resolve(result?.data);
+});
+
+ipcMain.handle('orchestrator:info', () => {
+  const { config } = orch.loadOrchestratorConfig(localConfigDir());
+  const promptFile = orch.writeOrchestratorPromptFile(userDataDir(), localConfigDir());
+  return {
+    defaultCommand: config.command || null,
+    workerAgent: config.workerAgent || 'pi',
+    launchCommands: {
+      pi: orch.buildOrchestratorLaunchCommand('pi'),
+      claude: orch.buildOrchestratorLaunchCommand('claude'),
+    },
+    promptFile,
+  };
 });
 
 // ---- clipboard (xterm manages its own selection, so we copy/paste explicitly) ----
@@ -464,25 +561,42 @@ ipcMain.handle('snapshot:save', () => safeTakeSnapshot('manual'));
 ipcMain.handle('snapshot:list', () => store.snapshotSummaries(userDataDir()));
 ipcMain.handle('snapshot:plan', (_e, name) => store.planSnapshotRestore(userDataDir(), liveShells(), name));
 
-ipcMain.handle('session:start', (_e, { slug, cwd, cols, rows, initialCommand }) => {
+ipcMain.handle('session:start', (_e, { slug, role, cwd, cols, rows, initialCommand }) => {
+  let promptFile = null;
+  if (role === 'orchestrator') {
+    try {
+      promptFile = orch.writeOrchestratorPromptFile(userDataDir(), localConfigDir());
+    } catch {
+      /* best effort */
+    }
+  }
   const { proc, isNew, startDir } = shell.spawnSession({
     slug,
+    role,
     cwd,
     cols,
     rows,
     updatesDir: sessionUpdatesDir(),
     agentsDir: agentRegistryDir(),
+    inboxDir: agentInboxDir(),
+    ctlSocket: controlServer?.socketPath || null,
+    ctlToken: controlServer?.token || null,
+    promptFile,
+    extraBins: [bundledBinDir()].filter(Boolean),
   });
   const ptyId = crypto.randomUUID();
-  ptys.set(ptyId, { proc, slug });
+  const ring = transcript.createRingBuffer();
+  ptys.set(ptyId, { proc, slug, ring });
 
   proc.onData((data) => {
+    ring.append(data);
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('session:data', { ptyId, data });
     }
   });
   proc.onExit(() => {
     ptys.delete(ptyId);
+    controlServer?.notifyRuntimeChange('exit', slug);
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('session:exit', { ptyId });
     }
@@ -490,7 +604,7 @@ ipcMain.handle('session:start', (_e, { slug, cwd, cols, rows, initialCommand }) 
 
   // Some shells cd on startup (RVM/oh-my-zsh here), overriding the pty's cwd.
   // Once the shell settles at its first prompt, cd into the repo.
-  // initialCommand (snapshot restore) runs right after that cd.
+  // initialCommand (snapshot restore / orchestrator spawn) runs right after that cd.
   if (isNew) scheduleInitialCd(proc, startDir, typeof initialCommand === 'string' ? initialCommand : null);
 
   return { ptyId };

@@ -15,6 +15,7 @@ Each session is your login shell running on its own pty, wired straight to the t
 
 | | |
 |---|---|
+| ♛ **Scope Orchestrator** | One pinned "king" session per scope (`⌘0`) that sees every worker tab's status, reads transcripts/output, spawns workers, sends prompts, tags tabs, and waits for completions |
 | 🔔 **Needs-attention highlight** | A tab lights up when something changes while you're elsewhere — its agent finished or is asking you something, a PR's CI failed — and resets once you look |
 | 🏷️ **Session tags** | Mark tabs `in progress`, `needs review`, `needs QA`, `blocked`, … or your own tags; filter the sidebar by tag |
 | 🔀 **PRs & tickets on every tab** | Each tab shows the PRs its agent opened (with live CI / review state) and the tickets it worked on |
@@ -22,6 +23,36 @@ Each session is your login shell running on its own pty, wired straight to the t
 | ⌨️ **Command palette** | ⌘⇧P for every action; ⌘P to fuzzy-find and open repos |
 | ✍️ **Auto-named tabs** | Tabs name themselves from the terminal title — with the pi extension, from the first meaningful prompt (double-click to rename) |
 | 🖼️ **Agent-friendly terminal** | ⇧⏎ newlines, paste an image as a file path, ⌘-click links, kitty keyboard protocol |
+
+## Scope Orchestrator
+
+When a project has ten tabs running in parallel, you want one place that sees the whole board and can kick off or nudge work for you. Every horizontal scope gets one optional pinned **Orchestrator** tab at the top of its sidebar (`⌘0`, or click **♛ Orchestrator**).
+
+It's a normal terminal running **pi**, **Claude Code**, or any agent you prefer — wired to VibeDeck over a local, token-authenticated Unix socket (`vibedeck-ctl`, automatically on `PATH` inside VibeDeck):
+
+- **Full scope status** — `vibedeck-ctl status` lists every worker tab in the same scope: index, name, tags, live agent (`pi` / `claude` / shell), state (`working` / `idle` / `waiting` / `stopped`), attention reason, PRs + CI + review state, and tickets.
+- **Inspect any tab** — `vibedeck-ctl read <target>` reads clean recent turns from that tab's `pi` / Claude Code `.jsonl` transcript (plus ANSI-stripped terminal tail for plain shells or prompts).
+- **Trigger & reply** — `vibedeck-ctl send <target> <message>` sends instructions to a worker tab:
+  - for **`pi` tabs** (with the companion extension), messages go through native `pi.sendUserMessage()` (`--follow-up` or `--steer`), even while `pi` is busy;
+  - for **Claude Code** and plain shells, messages are sent idle-safely via bracketed paste (refusing if the tab is busy, waiting on a prompt, or currently focused by you unless `--force` is passed).
+- **Spawn & organize** — `vibedeck-ctl spawn [--name ...] [--agent pi|claude|shell] [--tag ...] [--prompt ...]`, plus `tag`, `untag`, `rename`, `focus`, and `close`.
+- **Event-driven waiting** — `vibedeck-ctl wait [target ...] [--all] [--timeout SECS]` wakes up as soon as a worker finishes, asks a question, or exits (no polling).
+
+**Quick launch:** `⌘⇧P` → **Start Orchestrator with pi** or **Start Orchestrator with Claude Code** opens the pinned tab and launches the agent with VibeDeck's built-in orchestrator instructions (for `pi` with the companion extension, running plain `pi` inside the Orchestrator tab injects those instructions automatically).
+
+**Local customization (gitignored):** add an optional `orchestrator` block to `local/config.json` (see `examples/local/`) to auto-launch your preferred agent, choose the default worker agent, or append team/stack-specific workflow instructions via `promptFile`:
+
+```jsonc
+{
+  "orchestrator": {
+    "command": "pi",
+    "workerAgent": "pi",
+    "promptFile": "./orchestrator.md"
+  }
+}
+```
+
+**Guardrails:** each Orchestrator is scoped strictly to its own horizontal scope; worker tabs have read-only access by default (`status` / `read`), while mutations (`send`, `spawn`, `tag`, `close`) are restricted to the Orchestrator tab.
 
 ## Needs attention
 
@@ -186,7 +217,8 @@ Electron renderer (UI)  ──IPC──►  main process  ──►  node-pty  �
 - `⌘P` — repo palette (search repos under your parent folders, open as a scope)
 - `⌘⇧P` — command palette (tags, snapshots, rename, PRs & tickets, …)
 - `⌘T` — new session in the active scope (or `Ctrl`+`Shift`+backtick, VS Code style) · `⌘W` — close the active session
-- `⌘1`–`⌘9` — jump to a session in the active scope (within the tag filter, if one is on)
+- `⌘0` — open or focus the active scope's **Orchestrator** tab
+- `⌘1`–`⌘9` — jump to a worker session in the active scope (within the tag filter, if one is on)
 - `⌘⇧[` / `⌘⇧]` — previous / next scope (the top bar)
 - `⌘⇧'` / `⌘⇧\` — previous / next session (the sidebar)
 - `⌘C` / `⌘V` — copy the selection / paste · `⌘A` — select all

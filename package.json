@@ -39,7 +39,8 @@
       "buildResources": "build"
     },
     "asarUnpack": [
-      "**/node_modules/node-pty/**"
+      "**/node_modules/node-pty/**",
+      "**/integrations/bin/**"
     ],
     "mac": {
       "target": "dmg",

@@ -715,3 +715,85 @@ body.resizing .terminals {
 .source-chip button:hover {
   color: var(--danger);
 }
+
+/* ---- per-scope orchestrator ("King") slot ---- */
+.orchestrator-slot {
+  flex-shrink: 0;
+}
+.session-orchestrator {
+  border: 1px solid color-mix(in srgb, #f0c25c 28%, var(--border));
+  background: color-mix(in srgb, #f0c25c 7%, var(--bg-3));
+}
+.session-orchestrator:hover {
+  border-color: color-mix(in srgb, #f0c25c 45%, var(--border));
+  background: color-mix(in srgb, #f0c25c 11%, var(--bg-3));
+}
+.session-orchestrator.active {
+  border-color: color-mix(in srgb, #f0c25c 60%, var(--accent));
+  background: color-mix(in srgb, #f0c25c 14%, var(--bg-active));
+}
+.orchestrator-header {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.orchestrator-icon {
+  color: #f0c25c;
+  font-size: 12px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.orchestrator-kbd {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--fg-dim);
+  opacity: 0.75;
+  padding: 1px 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg) 60%, transparent);
+}
+.btn-orchestrator {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 9px;
+  font-size: 12px;
+  color: var(--fg-dim);
+  border-style: dashed;
+  border-color: color-mix(in srgb, #f0c25c 30%, var(--border));
+  background: color-mix(in srgb, #f0c25c 4%, var(--bg-2));
+}
+.btn-orchestrator:hover {
+  color: var(--fg);
+  border-style: solid;
+  border-color: color-mix(in srgb, #f0c25c 55%, var(--border));
+  background: color-mix(in srgb, #f0c25c 10%, var(--bg-3));
+}
+.btn-orchestrator-label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: inherit;
+}
+.sidebar-divider {
+  height: 1px;
+  flex-shrink: 0;
+  background: var(--border);
+  opacity: 0.7;
+  margin: 0 2px;
+}
+.status-orchestrator-badge {
+  color: #f0c25c;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, #f0c25c 38%, transparent);
+  background: color-mix(in srgb, #f0c25c 12%, transparent);
+}
+

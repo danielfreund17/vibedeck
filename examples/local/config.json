@@ -17,5 +17,10 @@
       "resolve": "./resolve-jira.js",
       "refreshSeconds": 300
     }
-  ]
+  ],
+  "orchestrator": {
+    "command": "pi",
+    "workerAgent": "pi",
+    "promptFile": "./orchestrator.md"
+  }
 }

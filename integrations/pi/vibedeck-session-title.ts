@@ -9,7 +9,16 @@
  */
 
 import { Buffer } from 'node:buffer';
-import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  watch,
+  writeFileSync,
+  type FSWatcher,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
@@ -105,6 +114,27 @@ function unregisterSession(): void {
   if (file) rmSync(file, { force: true });
 }
 
+// Per-process inbox directory where VibeDeck's scope orchestrator drops messages
+// for native delivery via `pi.sendUserMessage()` (supports followUp / steer).
+function inboxDir(): string | null {
+  if (!process.env.VIBEDECK_SESSION_SLUG) return null;
+  const base =
+    process.env.VIBEDECK_INBOX_DIR || join(homedir(), 'Library/Application Support/vibedeck/agent-inbox');
+  return join(base, `pi-${process.pid}`);
+}
+
+function readOrchestratorPrompt(): string | null {
+  if (process.env.VIBEDECK_ROLE !== 'orchestrator') return null;
+  const file = process.env.VIBEDECK_ORCHESTRATOR_PROMPT_FILE;
+  if (!file) return null;
+  try {
+    const content = readFileSync(file, 'utf8').trim();
+    return content || null;
+  } catch {
+    return null;
+  }
+}
+
 // What pi is doing, for VibeDeck's "needs attention" highlight.
 type AgentState = 'idle' | 'working' | 'waiting';
 let agentState: AgentState = 'idle';
@@ -119,6 +149,103 @@ function emitVibeDeckTitle(ctx: ExtensionContext, title: string): void {
 export default function (pi: ExtensionAPI) {
   let generated = false;
   let running = false;
+  let inboxWatcher: FSWatcher | null = null;
+  let inboxPoll: ReturnType<typeof setInterval> | null = null;
+  const handledInboxIds = new Set<string>();
+
+  const writeAck = (dir: string, id: string, ack: Record<string, unknown>) => {
+    try {
+      const file = join(dir, `ack-${id}.json`);
+      writeFileSync(`${file}.tmp`, JSON.stringify(ack), 'utf8');
+      renameSync(`${file}.tmp`, file);
+    } catch {
+      /* best effort */
+    }
+  };
+
+  const drainInbox = () => {
+    const dir = inboxDir();
+    if (!dir) return;
+    let names: string[];
+    try {
+      names = readdirSync(dir).filter((n) => n.startsWith('msg-') && n.endsWith('.json')).sort();
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      const file = join(dir, name);
+      let msg: { id?: string; text?: string; deliverAs?: string; force?: boolean } | null = null;
+      try {
+        msg = JSON.parse(readFileSync(file, 'utf8'));
+      } catch {
+        continue;
+      }
+      try {
+        rmSync(file, { force: true });
+      } catch {
+        /* already removed */
+      }
+      if (!msg || typeof msg.id !== 'string' || typeof msg.text !== 'string' || !msg.text.trim()) continue;
+      if (handledInboxIds.has(msg.id)) continue;
+      handledInboxIds.add(msg.id);
+      if (handledInboxIds.size > 200) handledInboxIds.clear();
+
+      if (agentState === 'waiting' && !msg.force) {
+        writeAck(dir, msg.id, { ok: false, error: 'pi is waiting for user input on a prompt' });
+        continue;
+      }
+
+      const deliverAs = msg.deliverAs === 'steer' ? 'steer' : 'followUp';
+      try {
+        if (running) {
+          pi.sendUserMessage(msg.text, { deliverAs });
+          writeAck(dir, msg.id, { ok: true, delivered: deliverAs });
+        } else {
+          pi.sendUserMessage(msg.text);
+          writeAck(dir, msg.id, { ok: true, delivered: 'immediate' });
+        }
+      } catch (err) {
+        writeAck(dir, msg.id, { ok: false, error: String((err as Error)?.message || err) });
+      }
+    }
+  };
+
+  const startInbox = () => {
+    const dir = inboxDir();
+    if (!dir) return;
+    try {
+      mkdirSync(dir, { recursive: true });
+      inboxWatcher?.close();
+      inboxWatcher = watch(dir, (_evt, fileName) => {
+        if (fileName && String(fileName).startsWith('msg-')) drainInbox();
+      });
+    } catch {
+      inboxWatcher = null;
+    }
+    if (!inboxPoll) inboxPoll = setInterval(drainInbox, 1000);
+    drainInbox();
+  };
+
+  const stopInbox = () => {
+    try {
+      inboxWatcher?.close();
+    } catch {
+      /* noop */
+    }
+    inboxWatcher = null;
+    if (inboxPoll) {
+      clearInterval(inboxPoll);
+      inboxPoll = null;
+    }
+    const dir = inboxDir();
+    if (dir) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        /* best effort */
+      }
+    }
+  };
 
   const setAgentState = (ctx: ExtensionContext, next: AgentState) => {
     if (next === agentState) return;
@@ -148,6 +275,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on('session_start', async (_event, ctx) => {
     registerSession(ctx);
+    startInbox();
     running = false;
     agentState = 'idle';
     emitVibeDeckTitle(ctx, pi.getSessionName() || fallbackTitle(ctx));
@@ -155,7 +283,10 @@ export default function (pi: ExtensionAPI) {
 
   pi.on('session_shutdown', async (event) => {
     // reload/new/resume/fork are followed by session_start, which re-registers.
-    if (event.reason === 'quit') unregisterSession();
+    if (event.reason === 'quit') {
+      stopInbox();
+      unregisterSession();
+    }
   });
 
   pi.on('session_info_changed', async (event, ctx) => {
@@ -164,19 +295,34 @@ export default function (pi: ExtensionAPI) {
 
   pi.on('before_agent_start', async (event, ctx) => {
     registerSession(ctx); // cheap; keeps the registry right after /resume, /new, /fork
+
+    // Auto-inject orchestrator context when this pi runs inside a VibeDeck
+    // Orchestrator tab (avoid duplicating if passed via --append-system-prompt).
+    let promptOverride: { systemPrompt: string } | undefined;
+    const orchPrompt = readOrchestratorPrompt();
+    if (orchPrompt && !String(event.systemPrompt || '').includes('# VibeDeck Scope Orchestrator')) {
+      const opts = (event as { systemPromptOptions?: { sections?: Record<string, string> } }).systemPromptOptions;
+      if (opts?.sections) {
+        opts.sections.vibedeck_orchestrator = orchPrompt;
+      } else {
+        promptOverride = { systemPrompt: `${event.systemPrompt}\n\n${orchPrompt}` };
+      }
+    }
+
     if (generated) {
       emitVibeDeckTitle(ctx, pi.getSessionName() || fallbackTitle(ctx));
-      return;
+      return promptOverride;
     }
 
     const title = toTitle(event.prompt);
     if (!title) {
       emitVibeDeckTitle(ctx, pi.getSessionName() || fallbackTitle(ctx));
-      return;
+      return promptOverride;
     }
 
     generated = true;
     if (!pi.getSessionName()) pi.setSessionName(title);
     emitVibeDeckTitle(ctx, title);
+    return promptOverride;
   });
 }

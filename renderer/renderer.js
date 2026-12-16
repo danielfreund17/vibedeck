@@ -103,6 +103,7 @@ function newSlug() {
 }
 function persist() {
   scheduleWorkSync();
+  scheduleRuntimeSync();
   return api.saveState(state);
 }
 
@@ -113,8 +114,56 @@ function persistSoon() {
   persistTimer = setTimeout(() => {
     persistTimer = null;
     scheduleWorkSync();
+    scheduleRuntimeSync();
     api.saveState(state);
   }, 400);
+}
+
+// Lightweight state + activity mirror pushed to the main process so the
+// per-scope Orchestrator control server always has fresh visibility.
+let runtimeSyncTimer = null;
+function buildRuntimeMirror() {
+  const activityBySessionId = {};
+  for (const [sid, rec] of tabActivity.entries()) {
+    activityBySessionId[sid] = {
+      agentState: rec.agentState || null,
+      attention: rec.attention ? { ...rec.attention } : null,
+      lastOutput: rec.lastOutput || null,
+      busy: busySessionIds.has(sid),
+    };
+  }
+  return {
+    repos: (state.repos || []).map((repo) => ({
+      id: repo.id,
+      name: repo.name,
+      cwd: repo.cwd,
+      sessions: (repo.sessions || []).map((s) => ({
+        id: s.id,
+        slug: s.slug,
+        name: s.name,
+        role: s.role === 'orchestrator' ? 'orchestrator' : 'worker',
+        cwd: s.cwd || repo.cwd,
+        tags: Array.isArray(s.tags) ? s.tags : [],
+        tickets: Array.isArray(s.tickets) ? s.tickets : [],
+        prs: Array.isArray(s.prs) ? s.prs : [],
+      })),
+    })),
+    activeRepoId: state.activeRepoId,
+    activeSessionByRepo: { ...(state.activeSessionByRepo || {}) },
+    windowFocused: document.hasFocus() && !document.hidden,
+    activityBySessionId,
+  };
+}
+
+function syncRuntimeNow() {
+  clearTimeout(runtimeSyncTimer);
+  runtimeSyncTimer = null;
+  api.syncRuntime(buildRuntimeMirror());
+}
+
+function scheduleRuntimeSync() {
+  if (runtimeSyncTimer) return;
+  runtimeSyncTimer = setTimeout(syncRuntimeNow, 100);
 }
 
 // Auto-naming: manual names always win. Agent-like titles (for example from a
@@ -166,6 +215,7 @@ function applyAutoTitle(session, rawTitle) {
   if (parsed.agentState) {
     const kind = noteAgentState(activityFor(session.id), parsed.agentState);
     if (kind) raiseAttention(session.id, kind);
+    syncRuntimeNow();
   }
 
   if (parsed.metadata?.cwd && parsed.metadata.cwd !== session.cwd) {
@@ -187,6 +237,19 @@ function applyAutoTitle(session, rawTitle) {
   }
   persistSoon();
 }
+function isOrchestrator(session) {
+  return session?.role === 'orchestrator';
+}
+function orchestratorOf(repo) {
+  return repo?.sessions?.find(isOrchestrator) || null;
+}
+function workerSessions(repo) {
+  return (repo?.sessions || []).filter((s) => !isOrchestrator(s));
+}
+function workerIndexOf(repo, sessionId) {
+  const idx = workerSessions(repo).findIndex((s) => s.id === sessionId);
+  return idx >= 0 ? idx + 1 : null;
+}
 function activeRepo() {
   return state.repos.find((r) => r.id === state.activeRepoId) || null;
 }
@@ -203,14 +266,26 @@ function normalizeStateShape() {
   state.tags = normalizeTagLibrary(state.tags);
   for (const repo of state.repos || []) {
     if (!Array.isArray(repo.sessions)) repo.sessions = [];
+    let seenOrchestrator = false;
     for (const session of repo.sessions) {
       if (!session.cwd) session.cwd = repo.cwd;
       delete session.cwdSource; // retired: worktree guessing / pinning
       delete session.worktreeLocked;
       normalizeSessionWork(session);
+      if (session.role === 'orchestrator' && !seenOrchestrator) {
+        seenOrchestrator = true;
+      } else {
+        delete session.role;
+      }
       if (!session.nameSource) session.nameSource = session.pinned ? 'manual' : 'default';
       session.pinned = session.nameSource === 'manual'; // keep old state readers compatible
       session.tags = normalizeSessionTags(session.tags, state.tags);
+    }
+    // Keep the scope's Orchestrator pinned at index 0.
+    const orchIdx = repo.sessions.findIndex(isOrchestrator);
+    if (orchIdx > 0) {
+      const [orchSession] = repo.sessions.splice(orchIdx, 1);
+      repo.sessions.unshift(orchSession);
     }
   }
 }
@@ -484,13 +559,15 @@ function mergeSnapshotLayout(plan) {
           id: snapSession.id,
           name: snapSession.name,
           nameSource: snapSession.nameSource || 'default',
+          ...(snapSession.role === 'orchestrator' ? { role: 'orchestrator' } : {}),
           cwd: snapSession.cwd || repo.cwd,
           slug: slugTaken ? newSlug() : snapSession.slug,
           pinned: snapSession.nameSource === 'manual',
           tags: normalizeSessionTags(snapSession.tags, state.tags),
         };
         normalizeSessionWork(session);
-        repo.sessions.push(session);
+        if (session.role === 'orchestrator') repo.sessions.unshift(session);
+        else repo.sessions.push(session);
         found = { repo, session };
       }
       targets.push({ ...found, command: commands.get(snapSession.id) });
@@ -939,7 +1016,30 @@ async function openPalette() {
 }
 
 function commandItems() {
+  const repo = activeRepo();
+  const hasOrch = Boolean(orchestratorOf(repo));
   return [
+    {
+      label: hasOrch ? 'Focus Orchestrator' : 'Open Orchestrator',
+      detail: 'Open or jump to this scope’s Orchestrator tab (⌘0)',
+      keywords: 'orchestrator king manager control coordinator scope',
+      enabled: Boolean(repo),
+      run: () => openOrchestrator(repo.id),
+    },
+    {
+      label: 'Start Orchestrator with pi',
+      detail: 'Open this scope’s Orchestrator tab and launch pi with scope control context',
+      keywords: 'orchestrator king pi start launch coordinator',
+      enabled: Boolean(repo),
+      run: () => openOrchestrator(repo.id, { launchAgent: 'pi' }),
+    },
+    {
+      label: 'Start Orchestrator with Claude Code',
+      detail: 'Open this scope’s Orchestrator tab and launch Claude Code with scope control context',
+      keywords: 'orchestrator king claude start launch coordinator',
+      enabled: Boolean(repo),
+      run: () => openOrchestrator(repo.id, { launchAgent: 'claude' }),
+    },
     {
       label: 'Go to Next Tab Needing Attention',
       detail: 'Jump to the tab that has waited longest for a look (⌘J)',
@@ -1176,16 +1276,63 @@ async function removeRepo(repoId) {
   render();
 }
 
+async function openOrchestrator(repoId, { launchAgent = null } = {}) {
+  const repo = state.repos.find((r) => r.id === repoId);
+  if (!repo) return null;
+
+  const info = await api.orchestratorInfo().catch(() => null);
+  const launchCmd = launchAgent ? info?.launchCommands?.[launchAgent] || null : info?.defaultCommand || null;
+
+  let session = orchestratorOf(repo);
+  if (!session) {
+    session = {
+      id: uid(),
+      role: 'orchestrator',
+      name: 'Orchestrator',
+      nameSource: 'manual',
+      cwd: repo.cwd,
+      slug: newSlug(),
+      pinned: true,
+      tags: [],
+      tickets: [],
+      prs: [],
+      hiddenWork: [],
+    };
+    repo.sessions.unshift(session);
+    if (launchCmd) pendingInitialCommands.set(session.id, launchCmd);
+    state.activeRepoId = repoId;
+    state.activeSessionByRepo[repoId] = session.id;
+    await persist();
+    render();
+    syncRuntimeNow();
+    return session;
+  }
+
+  // Existing orchestrator tab: focus it, and if the user explicitly picked an
+  // agent to start and none is running yet, launch it in the tab.
+  if (launchAgent && launchCmd) {
+    const entry = terminals.get(session.id);
+    if (!entry) {
+      pendingInitialCommands.set(session.id, launchCmd);
+    } else if (!activityFor(session.id).agentState) {
+      api.writeSession(entry.ptyId, `${launchCmd}\r`);
+    }
+  }
+  await selectSession(repoId, session.id);
+  return session;
+}
+
 async function addSession(repoId) {
   const repo = state.repos.find((r) => r.id === repoId);
   if (!repo) return;
   const session = {
     id: uid(),
-    name: `session ${repo.sessions.length + 1}`,
+    name: `session ${workerSessions(repo).length + 1}`,
     nameSource: 'default',
     cwd: repo.cwd,
     slug: newSlug(),
     pinned: false,
+    tags: [],
     tickets: [],
     prs: [],
     hiddenWork: [],
@@ -1249,18 +1396,21 @@ async function selectRepo(repoId) {
   state.activeRepoId = repoId;
   await persist();
   render();
+  syncRuntimeNow();
 }
 async function selectSession(repoId, sessionId) {
   state.activeRepoId = repoId;
   state.activeSessionByRepo[repoId] = sessionId;
   await persist();
   render();
+  syncRuntimeNow();
 }
 
 // Move up (-1) / down (+1) the active scope's session list, wrapping around.
 function cycleSession(dir) {
   const repo = activeRepo();
-  const sessions = repo ? visibleSessions(repo) : [];
+  const orchSession = repo ? orchestratorOf(repo) : null;
+  const sessions = repo ? [...(orchSession ? [orchSession] : []), ...visibleSessions(repo)] : [];
   if (!sessions.length) return;
   let idx = sessions.findIndex((s) => s.id === activeSessionId(repo.id));
   if (idx === -1) idx = dir > 0 ? -1 : 0;
@@ -1316,6 +1466,7 @@ function renderAttention() {
   renderTopbar();
   renderSidebar();
   api.setAttentionCount(attentionQueue(state.repos, tabActivity).length);
+  syncRuntimeNow();
 }
 
 function markReviewed(sessionId) {
@@ -1400,7 +1551,8 @@ function moveSession(repoId, draggedSessionId, targetSessionId, placeAfterTarget
   if (!repo) return;
 
   const fromIndex = repo.sessions.findIndex((s) => s.id === draggedSessionId);
-  if (fromIndex === -1) return;
+  const initialTarget = repo.sessions.find((s) => s.id === targetSessionId);
+  if (fromIndex === -1 || isOrchestrator(repo.sessions[fromIndex]) || isOrchestrator(initialTarget)) return;
 
   const [moved] = repo.sessions.splice(fromIndex, 1);
   const targetIndex = repo.sessions.findIndex((s) => s.id === targetSessionId);
@@ -1481,6 +1633,7 @@ async function startTerminal(repo, session, { background = false } = {}) {
 
   const { ptyId } = await api.startSession({
     slug: session.slug,
+    role: session.role || 'worker',
     cwd: session.cwd || repo.cwd,
     cols: term.cols,
     rows: term.rows,
@@ -1562,7 +1715,8 @@ function renameActiveSession() {
 
 // ---------- tags ----------
 function visibleSessions(repo) {
-  return tagFilter ? repo.sessions.filter((s) => hasTag(s.tags, tagFilter)) : repo.sessions;
+  const workers = workerSessions(repo);
+  return tagFilter ? workers.filter((s) => hasTag(s.tags, tagFilter)) : workers;
 }
 
 function tagDot(color) {
@@ -1812,9 +1966,91 @@ function renderSidebar() {
     return;
   }
 
+  const activeSid = activeSessionId(repo.id);
+
+  // Pinned per-scope Orchestrator ("King") slot at the top of the sidebar.
+  const orchSlot = document.createElement('div');
+  orchSlot.className = 'orchestrator-slot';
+  const orchSession = orchestratorOf(repo);
+  if (orchSession) {
+    const attention = tabActivity.get(orchSession.id)?.attention || null;
+    const item = document.createElement('div');
+    item.className = 'session session-orchestrator' + (orchSession.id === activeSid ? ' active' : '');
+    item.dataset.sid = orchSession.id;
+
+    const dot = document.createElement('span');
+    dot.className =
+      'dot' +
+      (liveSlugs.has(orchSession.slug) ? ' live' : '') +
+      (busySessionIds.has(orchSession.id) ? ' busy' : '') +
+      (attention ? ' attention' : '') +
+      (isUrgent(attention) ? ' urgent' : '');
+    dot.dataset.sid = orchSession.id;
+    if (attention) dot.title = attentionTooltip(attention);
+
+    const content = document.createElement('div');
+    content.className = 'session-content';
+    content.onclick = () => selectSession(repo.id, orchSession.id);
+
+    const header = document.createElement('div');
+    header.className = 'orchestrator-header';
+    const crown = document.createElement('span');
+    crown.className = 'orchestrator-icon';
+    crown.textContent = '♛';
+    crown.setAttribute('aria-hidden', 'true');
+
+    const name = document.createElement('span');
+    name.className = 'session-name';
+    name.dataset.sid = orchSession.id;
+    name.textContent = orchSession.name;
+    name.title = `Scope Orchestrator (⌘0)\ncwd: ${prettyPath(orchSession.cwd || repo.cwd)}${attention ? `\n${attentionTooltip(attention)}` : ''}`;
+
+    const kbd = document.createElement('span');
+    kbd.className = 'orchestrator-kbd';
+    kbd.textContent = '⌘0';
+
+    header.append(crown, name, kbd);
+    content.append(header);
+
+    const meta = document.createElement('div');
+    meta.className = 'session-meta';
+    for (const tagName of orchSession.tags || []) meta.appendChild(renderTagPill(orchSession, tagName));
+    renderWorkChips(meta, orchSession, { max: 2, className: 'session-work' });
+    if (meta.childElementCount) content.append(meta);
+
+    const x = document.createElement('button');
+    x.className = 'session-x';
+    x.textContent = '×';
+    x.title = 'Close Orchestrator';
+    x.onclick = (e) => {
+      e.stopPropagation();
+      removeSession(repo.id, orchSession.id);
+    };
+
+    item.append(dot, content, x);
+    orchSlot.appendChild(item);
+  } else {
+    const btn = document.createElement('button');
+    btn.className = 'btn btn-orchestrator';
+    btn.title = 'Open the Orchestrator session for this scope (⌘0)';
+    btn.onclick = () => openOrchestrator(repo.id);
+    const label = document.createElement('span');
+    label.className = 'btn-orchestrator-label';
+    label.textContent = '♛ Orchestrator';
+    const kbd = document.createElement('span');
+    kbd.className = 'orchestrator-kbd';
+    kbd.textContent = '⌘0';
+    btn.append(label, kbd);
+    orchSlot.appendChild(btn);
+  }
+  el.sidebar.appendChild(orchSlot);
+
+  const divider = document.createElement('div');
+  divider.className = 'sidebar-divider';
+  el.sidebar.appendChild(divider);
+
   const list = document.createElement('div');
   list.className = 'session-list';
-  const activeSid = activeSessionId(repo.id);
 
   let draggedSessionId = null;
 
@@ -1834,7 +2070,7 @@ function renderSidebar() {
     pill.className = 'session-tag';
     pill.style.setProperty('--tag-color', tagColor(state.tags, tagFilter));
     pill.textContent = tagFilter;
-    label.append(pill, ` · ${visibleSessions(repo).length}/${repo.sessions.length}`);
+    label.append(pill, ` · ${visibleSessions(repo).length}/${workerSessions(repo).length}`);
     const clear = document.createElement('button');
     clear.className = 'tag-filter-clear';
     clear.textContent = 'Show all';
@@ -1944,6 +2180,13 @@ function renderStatusbar() {
   repoName.className = 'status-repo';
   repoName.textContent = repo.name;
   parts.push(repoName);
+
+  if (isOrchestrator(session)) {
+    const badge = document.createElement('span');
+    badge.className = 'status-orchestrator-badge';
+    badge.textContent = '♛ Orchestrator';
+    parts.push(badge);
+  }
 
   const cwd = document.createElement('span');
   cwd.className = 'status-cwd';
@@ -2058,7 +2301,12 @@ function trackSessionCwd(entry, data, sessionId) {
   }
   // Our shell hook reports the cwd at every prompt, so a report also means
   // whatever agent ran in the tab has exited back to the shell.
-  if (sawPrompt) noteShellPrompt(activityFor(sessionId));
+  if (sawPrompt) {
+    const rec = activityFor(sessionId);
+    const hadState = Boolean(rec.agentState);
+    noteShellPrompt(rec);
+    if (hadState) syncRuntimeNow();
+  }
 
   const lastStart = buf.lastIndexOf('\x1b]7;');
   const lastBel = buf.lastIndexOf('\x07');
@@ -2101,8 +2349,13 @@ window.addEventListener('resize', fitActive);
 window.addEventListener('focus', () => {
   refreshWork();
   scheduleReview(); // coming back to a flagged tab counts as looking at it
+  syncRuntimeNow();
 });
-document.addEventListener('visibilitychange', scheduleReview);
+window.addEventListener('blur', syncRuntimeNow);
+document.addEventListener('visibilitychange', () => {
+  scheduleReview();
+  syncRuntimeNow();
+});
 
 // Draggable divider: resize the sidebar, persist the width, refit live.
 function applySidebarWidth() {
@@ -2187,6 +2440,14 @@ async function init() {
   api.onWorkRefs((payload) => applyWorkRefs(payload));
   api.onWorkTickets((tickets) => applyWorkTickets(tickets));
   api.onWorkPrs((payload) => applyWorkPrs(payload));
+  api.onOrchestratorCommand(async ({ id, action, params }) => {
+    try {
+      const data = await handleOrchestratorCommand(action, params || {});
+      api.replyOrchestratorCommand(id, { data });
+    } catch (error) {
+      api.replyOrchestratorCommand(id, { error: String(error?.message || error) });
+    }
+  });
 
   // Shortcuts routed from the native menu (main process).
   api.onMenu(async (action) => {
@@ -2197,7 +2458,9 @@ async function init() {
     else if (action === 'palette') openPalette();
     else if (action === 'command-palette') openCommandPalette();
     else if (action === 'next-attention') goToNextAttention();
-    else if (action === 'new-session') {
+    else if (action === 'orchestrator') {
+      if (repo) openOrchestrator(repo.id);
+    } else if (action === 'new-session') {
       if (repo) addSession(repo.id);
     } else if (action === 'close-session') {
       const sid = repo ? activeSessionId(repo.id) : null;
@@ -2265,8 +2528,100 @@ async function init() {
   applySidebarWidth();
   initResizer();
   render();
+  syncRuntimeNow();
   // Nothing runs in a fresh launch — offer to bring the last snapshot back.
   restoreLatestSnapshot({ launchOffer: true }).catch(() => {});
+}
+
+async function handleOrchestratorCommand(action, params) {
+  const repo = state.repos.find((r) => r.id === params.scopeId);
+  if (!repo) throw new Error('scope not found');
+
+  if (action === 'spawn') {
+    const appliedTags = [];
+    for (const rawTag of params.tags || []) {
+      const ensured = ensureTag(state.tags, rawTag);
+      if (ensured) appliedTags.push(ensured.name);
+    }
+    const session = {
+      id: uid(),
+      name: params.name || `session ${workerSessions(repo).length + 1}`,
+      nameSource: params.name ? 'manual' : 'default',
+      cwd: params.cwd || repo.cwd,
+      slug: newSlug(),
+      pinned: Boolean(params.name),
+      tags: sortByLibrary(appliedTags, state.tags),
+      tickets: [],
+      prs: [],
+      hiddenWork: [],
+    };
+    repo.sessions.push(session);
+    if (params.initialCommand) pendingInitialCommands.set(session.id, params.initialCommand);
+    await persist();
+    render();
+    await ensureTerminal(repo, session, { background: true });
+    render();
+    syncRuntimeNow();
+    return {
+      index: workerIndexOf(repo, session.id),
+      id: session.id,
+      slug: session.slug,
+      name: session.name,
+      cwd: session.cwd,
+      tags: session.tags,
+    };
+  }
+
+  const session = repo.sessions.find((s) => s.id === params.sessionId);
+  if (!session || isOrchestrator(session)) throw new Error('worker tab not found');
+
+  if (action === 'start-tab') {
+    await ensureTerminal(repo, session, { background: true });
+    render();
+    syncRuntimeNow();
+    return { ok: true };
+  }
+
+  if (action === 'tag' || action === 'untag') {
+    let tags = Array.isArray(session.tags) ? [...session.tags] : [];
+    for (const raw of params.tags || []) {
+      if (action === 'tag') {
+        const ensured = ensureTag(state.tags, raw);
+        if (ensured) tags = withTag(tags, ensured.name);
+      } else {
+        tags = withoutTag(tags, raw);
+      }
+    }
+    session.tags = sortByLibrary(tags, state.tags);
+    await persist();
+    render();
+    syncRuntimeNow();
+    return { index: workerIndexOf(repo, session.id), id: session.id, slug: session.slug, name: session.name, tags: session.tags };
+  }
+
+  if (action === 'rename') {
+    session.name = String(params.name || '').trim() || session.name;
+    session.nameSource = 'manual';
+    session.pinned = true;
+    await persist();
+    render();
+    syncRuntimeNow();
+    return { index: workerIndexOf(repo, session.id), id: session.id, slug: session.slug, name: session.name };
+  }
+
+  if (action === 'focus') {
+    if (tagFilter && !hasTag(session.tags, tagFilter)) tagFilter = null;
+    await selectSession(repo.id, session.id);
+    return { ok: true };
+  }
+
+  if (action === 'close') {
+    await removeSession(repo.id, session.id);
+    syncRuntimeNow();
+    return { ok: true };
+  }
+
+  throw new Error(`unsupported renderer action: ${action}`);
 }
 
 init();
