@@ -118,37 +118,52 @@ function buildResumeCommand(agent) {
   if (!isSafeId(agent.sessionId)) throw new Error('invalid session id');
   if (!agent.cwd || !path.isAbsolute(agent.cwd)) throw new Error('invalid cwd');
   const flags = (agent.flags || []).filter((f) => SAFE_FLAG_VALUE_RE.test(f));
-  const resume = agent.kind === 'pi' ? ['--session', agent.sessionId] : ['--resume', agent.sessionId];
+  const useFile = agent.kind === 'pi' && agent.resumeByFile && typeof agent.sessionFile === 'string' && path.isAbsolute(agent.sessionFile);
+  const resume =
+    agent.kind === 'pi'
+      ? ['--session', useFile ? shellQuote(agent.sessionFile) : agent.sessionId]
+      : ['--resume', agent.sessionId];
   return `builtin cd -- ${shellQuote(agent.cwd)} && ${[agent.kind, ...flags, ...resume].join(' ')}`;
 }
 
+function normalizeSavedAgent(agent) {
+  if (!agent || !AGENT_KINDS.has(agent.kind) || !isSafeId(agent.sessionId) || !agent.cwd) return null;
+  return {
+    kind: agent.kind,
+    sessionId: agent.sessionId,
+    sessionFile: agent.sessionFile || null,
+    cwd: agent.cwd,
+    flags: Array.isArray(agent.flags) ? agent.flags : [],
+  };
+}
+
 // Combine the persisted layout with the live agents (keyed by session slug).
-function buildSnapshot({ state, agentsBySlug, trigger, now = new Date() }) {
+// For tabs whose shell is NOT currently live (e.g. never opened since launch, or
+// during a partial restore), carry forward their last known agent from state or
+// prior snapshots so a partial snapshot never erases unvisited tabs.
+function buildSnapshot({ state, agentsBySlug, previousAgentsBySlug = null, liveShellSlugs = null, trigger, now = new Date() }) {
   const agents = agentsBySlug || {};
+  const prevAgents = previousAgentsBySlug || {};
   let agentCount = 0;
   const repos = (state?.repos || []).map((repo) => ({
     id: repo.id,
     name: repo.name,
     cwd: repo.cwd,
     sessions: (repo.sessions || []).map((session) => {
-      const agent = agents[session.slug] || null;
+      let agent = normalizeSavedAgent(agents[session.slug]);
+      if (!agent && liveShellSlugs && !liveShellSlugs.has(session.slug)) {
+        agent = normalizeSavedAgent(session.lastAgent) || normalizeSavedAgent(prevAgents[session.slug]);
+      }
       if (agent) agentCount++;
       return {
         id: session.id,
         slug: session.slug,
         name: session.name,
         nameSource: session.nameSource,
+        ...(session.role === 'orchestrator' ? { role: 'orchestrator' } : {}),
         tags: Array.isArray(session.tags) ? session.tags : [],
         cwd: session.cwd || repo.cwd,
-        agent: agent
-          ? {
-              kind: agent.kind,
-              sessionId: agent.sessionId,
-              sessionFile: agent.sessionFile || null,
-              cwd: agent.cwd,
-              flags: agent.flags || [],
-            }
-          : null,
+        agent,
       };
     }),
   }));
@@ -220,16 +235,23 @@ function planRestore(snapshot, { liveAgentSlugs = new Set(), exists = () => true
         items.push({ ...base, action: 'skip', reason: 'already running' });
         continue;
       }
-      if (!exists(session.agent.cwd)) {
-        items.push({ ...base, action: 'skip', reason: `directory missing: ${session.agent.cwd}` });
-        continue;
+      let effectiveAgent = session.agent;
+      if (!exists(effectiveAgent.cwd)) {
+        // For pi sessions whose temporary worktree was deleted, we can still
+        // resume the exact session file from the parent repo folder if it exists.
+        if (effectiveAgent.kind === 'pi' && effectiveAgent.sessionFile && exists(effectiveAgent.sessionFile) && repo.cwd && exists(repo.cwd)) {
+          effectiveAgent = { ...effectiveAgent, cwd: repo.cwd, resumeByFile: true };
+        } else {
+          items.push({ ...base, action: 'skip', reason: `directory missing: ${effectiveAgent.cwd}` });
+          continue;
+        }
       }
-      if (session.agent.sessionFile && !exists(session.agent.sessionFile)) {
+      if (effectiveAgent.sessionFile && !exists(effectiveAgent.sessionFile)) {
         items.push({ ...base, action: 'skip', reason: 'session file missing' });
         continue;
       }
       try {
-        items.push({ ...base, action: 'resume', command: buildResumeCommand(session.agent) });
+        items.push({ ...base, action: 'resume', command: buildResumeCommand(effectiveAgent) });
       } catch (error) {
         items.push({ ...base, action: 'skip', reason: error.message });
       }

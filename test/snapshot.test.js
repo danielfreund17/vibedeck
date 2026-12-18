@@ -161,3 +161,75 @@ test('planRestore should resume, skip running, and skip missing paths', () => {
     ]
   );
 });
+
+test('buildSnapshot should carry forward prior agents for un-mounted tabs without reviving exited live shells', () => {
+  const snapshot = snap.buildSnapshot({
+    state: {
+      repos: [
+        {
+          id: 'r1',
+          name: 'acme-api',
+          cwd: '/repo/acme-api',
+          sessions: [
+            { id: 's1', slug: 'tg_live_pi', name: 'Live pi', cwd: '/repo/acme-api' },
+            {
+              id: 's2',
+              slug: 'tg_unmounted',
+              name: 'Unmounted tab',
+              cwd: '/repo/acme-api',
+              lastAgent: { kind: 'pi', sessionId: 'saved-1', sessionFile: '/s1.jsonl', cwd: '/repo/acme-api', flags: [] },
+            },
+            { id: 's3', slug: 'tg_prev_snap', name: 'From prev snap', cwd: '/repo/acme-api' },
+            {
+              id: 's4',
+              slug: 'tg_exited',
+              name: 'User exited agent',
+              cwd: '/repo/acme-api',
+              lastAgent: { kind: 'pi', sessionId: 'exited-1', sessionFile: '/e1.jsonl', cwd: '/repo/acme-api', flags: [] },
+            },
+          ],
+        },
+      ],
+    },
+    agentsBySlug: {
+      tg_live_pi: { kind: 'pi', sessionId: 'live-1', sessionFile: '/l1.jsonl', cwd: '/repo/acme-api', flags: [] },
+    },
+    previousAgentsBySlug: {
+      tg_prev_snap: { kind: 'claude', sessionId: 'prev-1', sessionFile: '/p1.jsonl', cwd: '/repo/acme-api', flags: [] },
+    },
+    liveShellSlugs: new Set(['tg_live_pi', 'tg_exited']),
+    trigger: 'quit',
+  });
+
+  const byId = Object.fromEntries(snapshot.repos[0].sessions.map((s) => [s.id, s.agent]));
+  assert.equal(byId.s1.sessionId, 'live-1');
+  assert.equal(byId.s2.sessionId, 'saved-1', 'unmounted tab keeps its saved lastAgent');
+  assert.equal(byId.s3.sessionId, 'prev-1', 'unmounted tab falls back to prior snapshot');
+  assert.equal(byId.s4, null, 'live shell whose agent exited stays null');
+  assert.equal(snapshot.agentCount, 3);
+});
+
+test('planRestore should recover a pi session from a deleted worktree when its sessionFile and repo cwd still exist', () => {
+  const snapshot = {
+    repos: [
+      {
+        id: 'r1',
+        cwd: '/ok/repo',
+        sessions: [
+          {
+            id: 's1',
+            slug: 'tg_wt',
+            name: 'Deleted worktree tab',
+            agent: { kind: 'pi', sessionId: 'p1', cwd: '/gone/worktree', sessionFile: '/ok/p1.jsonl', flags: [] },
+          },
+        ],
+      },
+    ],
+  };
+  const items = snap.planRestore(snapshot, {
+    liveAgentSlugs: new Set(),
+    exists: (p) => !p.includes('/gone/'),
+  });
+  assert.equal(items[0].action, 'resume');
+  assert.equal(items[0].command, "builtin cd -- '/ok/repo' && pi --session '/ok/p1.jsonl'");
+});

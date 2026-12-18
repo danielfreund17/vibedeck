@@ -1,0 +1,431 @@
+#!/usr/bin/env node
+'use strict';
+
+// Control VibeDeck worker tabs within the current horizontal scope.
+// Designed for VibeDeck's per-scope Orchestrator ("King") session, and works
+// identically from pi, Claude Code, or any shell running inside VibeDeck.
+//
+// Usage:
+//   vibedeck-ctl brief [--json]
+//   vibedeck-ctl search <query> [--regex] [--archived] [--limit N] [--json]
+//   vibedeck-ctl status [--json]
+//   vibedeck-ctl read <target> [--turns N] [--tools] [--grep PATTERN] [--regex] [--around TURN] [--context N] [--terminal] [--lines N] [--json]
+//   vibedeck-ctl send <target> [<message>] [--stdin] [--follow-up|--steer|--pty] [--force] [--start] [--json]
+//   vibedeck-ctl spawn [--name NAME] [--agent pi|claude|shell] [--cwd DIR] [--tag TAG ...] [--prompt TEXT|--stdin] [--json]
+//   vibedeck-ctl wait [target ...] [--timeout SECS] [--all] [--json]
+//   vibedeck-ctl tag <target> <tag> [...] [--json]
+//   vibedeck-ctl untag <target> <tag> [...] [--json]
+//   vibedeck-ctl rename <target> <new-name> [--json]
+//   vibedeck-ctl focus <target> [--json]
+//   vibedeck-ctl close <target> [--force] [--json]
+//   vibedeck-ctl prompt
+
+const fs = require('node:fs');
+const net = require('node:net');
+
+const HELP = `usage: vibedeck-ctl <command> [options]
+
+Commands (scoped to the current VibeDeck horizontal scope):
+  brief                          Rich overview of every worker tab (goal, latest outcome, titles, files)
+  search <query>                 Fast full-history search across all tabs in this scope (--regex, --archived)
+  status                         Compact status line for every worker tab
+  read <target>                  Read a tab's turns, --grep <pattern>, --around <turn>, or --terminal
+  send <target> <message>        Send a prompt or command to a worker tab (or --stdin)
+  spawn [options]                Create and start a new worker tab in this scope
+  wait [target ...]              Wait until targeted worker(s) finish, ask input, or exit
+  tag <target> <tag> [...]       Add tag(s) to a worker tab
+  untag <target> <tag> [...]     Remove tag(s) from a worker tab
+  rename <target> <new-name>     Rename a worker tab
+  focus <target>                 Switch VibeDeck's focus to a worker tab
+  close <target> [--force]       Close a worker tab
+  prompt                         Print the orchestrator system prompt
+
+Targets can be a 1-based index (1, 2, …), slug, id, or unique name substring.
+Pass --json to any command for structured JSON output.
+`;
+
+function die(message, code = 1, asJson = false) {
+  if (asJson) process.stdout.write(JSON.stringify({ ok: false, error: message }) + '\n');
+  else process.stderr.write(`vibedeck-ctl: ${message}\n`);
+  process.exit(code);
+}
+
+function readStdinSync() {
+  return fs.readFileSync(0, 'utf8');
+}
+
+function parseFlags(argv) {
+  const positionals = [];
+  const flags = { _: [], tags: [], flags: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--') {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (a === '--json') flags.json = true;
+    else if (a === '-h' || a === '--help') flags.help = true;
+    else if (a === '--tools') flags.includeTools = true;
+    else if (a === '--terminal') flags.terminal = true;
+    else if (a === '--stdin') flags.stdin = true;
+    else if (a === '--steer') flags.mode = 'steer';
+    else if (a === '--follow-up') flags.mode = 'followUp';
+    else if (a === '--pty') flags.mode = 'pty';
+    else if (a === '--force') flags.force = true;
+    else if (a === '--start') flags.startIfStopped = true;
+    else if (a === '--all') flags.all = true;
+    else if (a === '--regex' || a === '-E') flags.regex = true;
+    else if (a === '--archived') flags.archived = true;
+    else if (a === '--grep' && argv[i + 1] != null) flags.grep = argv[++i];
+    else if (a === '--around' && argv[i + 1] != null) flags.around = Number(argv[++i]);
+    else if (a === '--context' && argv[i + 1] != null) flags.context = Number(argv[++i]);
+    else if (a === '--limit' && argv[i + 1] != null) flags.limit = Number(argv[++i]);
+    else if (a === '--turns' && argv[i + 1] != null) flags.turns = Number(argv[++i]);
+    else if (a === '--lines' && argv[i + 1] != null) flags.lines = Number(argv[++i]);
+    else if (a === '--timeout' && argv[i + 1] != null) flags.timeout = Number(argv[++i]);
+    else if (a === '--name' && argv[i + 1] != null) flags.name = argv[++i];
+    else if (a === '--agent' && argv[i + 1] != null) flags.agent = argv[++i];
+    else if (a === '--cwd' && argv[i + 1] != null) flags.cwd = argv[++i];
+    else if (a === '--prompt' && argv[i + 1] != null) flags.prompt = argv[++i];
+    else if (a === '--tag' && argv[i + 1] != null) flags.tags.push(argv[++i]);
+    else if (a === '--flag' && argv[i + 1] != null) flags.flags.push(argv[++i]);
+    else if (a.startsWith('--')) die(`unknown option: ${a}`, 2, flags.json);
+    else positionals.push(a);
+  }
+  return { positionals, flags };
+}
+
+function rpc(action, params) {
+  const socketPath = process.env.VIBEDECK_CTL_SOCKET;
+  const token = process.env.VIBEDECK_CTL_TOKEN;
+  const callerSlug = process.env.VIBEDECK_SESSION_SLUG;
+  if (!socketPath || !token || !callerSlug) {
+    return Promise.reject(new Error('not running inside a VibeDeck session (VIBEDECK_CTL_SOCKET/TOKEN/SESSION_SLUG unset)'));
+  }
+
+  return new Promise((resolve, reject) => {
+    const client = net.createConnection(socketPath);
+    let buf = '';
+    let done = false;
+    const finish = (err, res) => {
+      if (done) return;
+      done = true;
+      client.destroy();
+      if (err) reject(err);
+      else resolve(res);
+    };
+    client.on('connect', () => {
+      client.write(JSON.stringify({ token, callerSlug, action, params }) + '\n');
+    });
+    client.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      const nl = buf.indexOf('\n');
+      if (nl >= 0) {
+        try {
+          finish(null, JSON.parse(buf.slice(0, nl)));
+        } catch (err) {
+          finish(new Error(`invalid response from VibeDeck: ${err.message}`));
+        }
+      }
+    });
+    client.on('error', (err) => finish(new Error(`cannot reach VibeDeck (${err.code || err.message})`)));
+    client.on('end', () => {
+      if (!done) finish(new Error('VibeDeck closed the connection before responding'));
+    });
+  });
+}
+
+function clip(text, max) {
+  const s = String(text || '').trim();
+  return !max || s.length <= max ? s : `${s.slice(0, Math.max(0, max - 1))}…`;
+}
+
+function relativeAge(iso) {
+  if (!iso) return '';
+  const ms = Date.now() - new Date(iso).getTime();
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  const mins = Math.round(ms / 60000);
+  if (mins < 2) return 'just now';
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 48) return `${hrs}h ago`;
+  return `${Math.round(hrs / 24)}d ago`;
+}
+
+function formatWorkBrief(work, { includeTitles = false } = {}) {
+  const parts = [];
+  for (const t of work?.tickets || []) {
+    const st = t.state ? `:${t.state}` : '';
+    const title = includeTitles && t.title ? ` "${clip(t.title, 48)}"` : '';
+    parts.push(`${t.label}${st}${title}`);
+  }
+  for (const pr of work?.prs || []) {
+    const label = pr.repo && pr.number ? `${pr.repo.split('/').pop()}#${pr.number}` : pr.url;
+    const bits = [];
+    if (pr.isDraft) bits.push('draft');
+    else if (pr.state && pr.state !== 'OPEN') bits.push(pr.state.toLowerCase());
+    if (pr.checks === 'FAILURE' || pr.checks === 'ERROR') bits.push('CI:FAIL');
+    else if (pr.checks === 'PENDING' || pr.checks === 'EXPECTED') bits.push('CI:pending');
+    else if (pr.checks === 'SUCCESS') bits.push('CI:ok');
+    if (pr.reviewDecision === 'CHANGES_REQUESTED') bits.push('changes-requested');
+    else if (pr.reviewDecision === 'APPROVED') bits.push('approved');
+    const title = includeTitles && pr.title ? ` "${clip(pr.title, 48)}"` : '';
+    parts.push((bits.length ? `${label}(${bits.join(',')})` : label) + title);
+  }
+  return parts.join(', ');
+}
+
+function agentTag(w) {
+  if (!w.agent) return w.live ? 'shell' : 'stopped';
+  return w.agent.live === false ? `${w.agent.kind}:saved` : w.agent.kind;
+}
+
+function formatStatus(data) {
+  const lines = [`Scope: ${data.scope.name} (${data.scope.cwd}) — ${data.workers.length} worker tab(s)`];
+  if (!data.workers.length) {
+    lines.push('  (no worker tabs yet — use `vibedeck-ctl spawn` to create one)');
+    return lines.join('\n');
+  }
+  for (const w of data.workers) {
+    const flags = [];
+    if (w.attention) flags.push(`ATTN:${w.attention.kind}${w.attention.detail ? `(${w.attention.detail})` : ''}`);
+    if (w.viewing) flags.push('viewing');
+    if (w.tags?.length) flags.push(`tags:[${w.tags.join(', ')}]`);
+    const work = formatWorkBrief(w.work, { includeTitles: false });
+    if (work) flags.push(`work:[${work}]`);
+    const extra = flags.length ? `  ${flags.join('  ')}` : '';
+    lines.push(`  #${w.index} [${w.state}/${agentTag(w)}] ${w.name} (${w.slug})${extra}`);
+  }
+  return lines.join('\n');
+}
+
+function formatBrief(data) {
+  const lines = [`Scope brief: ${data.scope.name} (${data.scope.cwd}) — ${data.workers.length} worker tab(s)`];
+  if (!data.workers.length) {
+    lines.push('  (no worker tabs yet)');
+    return lines.join('\n');
+  }
+  for (const w of data.workers) {
+    const age = relativeAge(w.card?.lastMessageAt);
+    const meta = [];
+    if (age) meta.push(age);
+    if (w.card?.turnCount) meta.push(`${w.card.turnCount} turns`);
+    if (w.attention) meta.push(`ATTN:${w.attention.kind}${w.attention.detail ? `(${w.attention.detail})` : ''}`);
+    if (w.tags?.length) meta.push(`tags:[${w.tags.join(', ')}]`);
+    lines.push(`\n#${w.index} [${w.state}/${agentTag(w)}] ${w.name} (${w.slug})${meta.length ? ` — ${meta.join(' · ')}` : ''}`);
+    const work = formatWorkBrief(w.work, { includeTitles: true });
+    if (work) lines.push(`  work: ${work}`);
+    if (w.card?.goal) lines.push(`  goal: ${w.card.goal}`);
+    if (w.card?.lastAssistant) lines.push(`  latest: ${w.card.lastAssistant}`);
+    if (w.card?.editedFiles?.length) lines.push(`  files: ${w.card.editedFiles.join(', ')}`);
+  }
+  return lines.join('\n');
+}
+
+function formatSearch(data) {
+  const header = `Search "${data.query}" in ${data.scope.name}: ${data.totalMatches} matching tab(s) (searched ${data.searchedTabs})`;
+  if (!data.results.length) return `${header}\n  (no matches — try broader terms, --regex "a|b", or --archived)`;
+  const lines = [header];
+  for (const r of data.results) {
+    const ref = r.tab.archived ? `[archived/${r.tab.agent || 'tab'}]` : `#${r.tab.index} [${r.tab.state}/${r.tab.agent || 'tab'}]`;
+    const age = relativeAge(r.card?.lastMessageAt);
+    const tags = r.tab.tags?.length ? `  tags:[${r.tab.tags.join(', ')}]` : '';
+    lines.push(`\n${ref} ${r.tab.name} (${r.tab.slug})  score:${r.score}${age ? `  ${age}` : ''}${tags}`);
+    if (r.card?.goal) lines.push(`  goal: ${clip(r.card.goal, 180)}`);
+    for (const mh of r.metaHits) lines.push(`  hit(${mh})`);
+    for (const sn of r.snippets) {
+      const ts = sn.timestamp ? ` ${sn.timestamp.slice(0, 16)}` : '';
+      lines.push(`  turn #${sn.turnIndex} [${sn.role}${ts}]: ${sn.excerpt}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function formatRead(data) {
+  const w = data.tab;
+  const agentStr = w.agent ? `${w.agent.kind}${w.agent.pid ? ` (pid ${w.agent.pid})` : ' (saved transcript)'}` : w.live ? 'shell' : 'stopped';
+  const lines = [
+    `Tab #${w.index}: ${w.name} (${w.slug})`,
+    `State: ${w.state} | Agent: ${agentStr} | CWD: ${w.cwd}`,
+  ];
+  if (w.tags?.length) lines.push(`Tags: ${w.tags.join(', ')}`);
+  if (w.attention) lines.push(`Attention: ${w.attention.kind}${w.attention.detail ? ` — ${w.attention.detail}` : ''}`);
+  const work = formatWorkBrief(w.work, { includeTitles: true });
+  if (work) lines.push(`Work: ${work}`);
+
+  if (data.turns?.length) {
+    const label = data.totalMatches != null ? `Matched turns (${data.totalMatches} total)` : `Recent conversation (${data.turns.length} turns)`;
+    lines.push('', `--- ${label} ---`);
+    for (const turn of data.turns) {
+      const who = turn.role === 'user' ? 'USER' : 'ASSISTANT';
+      const idx = turn.turnIndex != null ? ` #${turn.turnIndex}` : '';
+      const mark = turn.matched ? ' *' : '';
+      const ts = turn.timestamp ? ` (${turn.timestamp})` : '';
+      lines.push(`[${who}${idx}${mark}${ts}]`);
+      if (turn.text) lines.push(turn.text);
+      if (turn.tools?.length) lines.push(`  tools: ${turn.tools.join(' | ')}`);
+      else if (turn.toolCount) lines.push(`  (${turn.toolCount} tool call${turn.toolCount === 1 ? '' : 's'})`);
+    }
+  } else if (data.transcriptError) {
+    lines.push('', `(transcript: ${data.transcriptError})`);
+  }
+
+  if (data.terminalTail?.length) {
+    lines.push('', `--- Terminal tail (${data.terminalTail.length} lines) ---`);
+    lines.push(...data.terminalTail);
+  }
+  return lines.join('\n');
+}
+
+function formatWait(data) {
+  if (data.timedOut) return `Timed out waiting. Current states:\n` + data.tabs.map((w) => `  #${w.index} [${w.state}] ${w.name}`).join('\n');
+  if (data.tab) {
+    const det = data.detail ? ` (${data.detail})` : '';
+    return `Event: ${data.event}${det} on #${data.tab.index} [${data.tab.state}] ${data.tab.name} (${data.tab.slug})`;
+  }
+  return `Event: ${data.event} (${data.tabs.length} tab(s))`;
+}
+
+async function main() {
+  const argv = process.argv.slice(2);
+  const cmd = argv[0];
+  if (!cmd || cmd === '-h' || cmd === '--help') {
+    process.stdout.write(HELP);
+    process.exit(0);
+  }
+
+  const { positionals, flags } = parseFlags(argv.slice(1));
+  if (flags.help) {
+    process.stdout.write(HELP);
+    process.exit(0);
+  }
+
+  let action = cmd;
+  let params = {};
+
+  if (cmd === 'status' || cmd === 'brief') {
+    params = {};
+  } else if (cmd === 'search') {
+    const query = positionals.join(' ').trim();
+    if (!query) die('usage: vibedeck-ctl search <query> [--regex] [--archived] [--limit N]', 2, flags.json);
+    params = { query, regex: Boolean(flags.regex), archived: Boolean(flags.archived), limit: flags.limit };
+  } else if (cmd === 'prompt') {
+    params = {};
+  } else if (cmd === 'read') {
+    const target = positionals[0];
+    if (!target) die('usage: vibedeck-ctl read <target> [--turns N] [--tools] [--grep PATTERN] [--around TURN] [--terminal] [--lines N]', 2, flags.json);
+    params = {
+      target,
+      turns: flags.turns,
+      includeTools: Boolean(flags.includeTools),
+      grep: flags.grep,
+      regex: Boolean(flags.regex),
+      around: flags.around,
+      context: flags.context,
+      mode: flags.terminal ? 'terminal' : 'auto',
+      terminalLines: flags.lines,
+    };
+  } else if (cmd === 'send') {
+    const target = positionals[0];
+    const message = flags.stdin ? readStdinSync() : positionals.slice(1).join(' ');
+    if (!target || !message.trim()) {
+      die('usage: vibedeck-ctl send <target> <message> (or --stdin)', 2, flags.json);
+    }
+    params = {
+      target,
+      message,
+      mode: flags.mode || 'auto',
+      force: Boolean(flags.force),
+      startIfStopped: Boolean(flags.startIfStopped),
+    };
+  } else if (cmd === 'spawn') {
+    const prompt = flags.stdin ? readStdinSync() : flags.prompt || positionals.join(' ');
+    params = {
+      name: flags.name,
+      agent: flags.agent,
+      cwd: flags.cwd,
+      tags: flags.tags,
+      flags: flags.flags,
+      prompt,
+    };
+  } else if (cmd === 'wait') {
+    params = {
+      targets: positionals,
+      timeoutSeconds: flags.timeout,
+      all: Boolean(flags.all),
+    };
+  } else if (cmd === 'tag' || cmd === 'untag') {
+    const target = positionals[0];
+    const tags = positionals.slice(1);
+    if (!target || !tags.length) die(`usage: vibedeck-ctl ${cmd} <target> <tag> [...]`, 2, flags.json);
+    params = { target, tags };
+  } else if (cmd === 'rename') {
+    const target = positionals[0];
+    const name = positionals.slice(1).join(' ');
+    if (!target || !name.trim()) die('usage: vibedeck-ctl rename <target> <new-name>', 2, flags.json);
+    params = { target, name };
+  } else if (cmd === 'focus') {
+    const target = positionals[0];
+    if (!target) die('usage: vibedeck-ctl focus <target>', 2, flags.json);
+    params = { target };
+  } else if (cmd === 'close') {
+    const target = positionals[0];
+    if (!target) die('usage: vibedeck-ctl close <target> [--force]', 2, flags.json);
+    params = { target, force: Boolean(flags.force) };
+  } else {
+    die(`unknown command "${cmd}" (run with --help)`, 2, flags.json);
+  }
+
+  let res;
+  try {
+    res = await rpc(action, params);
+  } catch (err) {
+    die(err.message, 1, flags.json);
+  }
+
+  if (!res.ok) {
+    if (flags.json) {
+      process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+      process.exit(1);
+    }
+    let msg = res.error || 'command failed';
+    if (Array.isArray(res.details) && res.details.length) {
+      msg += '\nMatches:\n' + res.details.map((m) => `  #${m.index} ${m.name} (${m.slug})`).join('\n');
+    }
+    die(msg, 1, false);
+  }
+
+  if (flags.json) {
+    process.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
+    return;
+  }
+
+  if (cmd === 'status') process.stdout.write(formatStatus(res.data) + '\n');
+  else if (cmd === 'brief') process.stdout.write(formatBrief(res.data) + '\n');
+  else if (cmd === 'search') process.stdout.write(formatSearch(res.data) + '\n');
+  else if (cmd === 'read') process.stdout.write(formatRead(res.data) + '\n');
+  else if (cmd === 'prompt') process.stdout.write(res.data.prompt);
+  else if (cmd === 'send') {
+    const t = res.data.tab;
+    process.stdout.write(`Sent to #${t.index} ${t.name} (${t.slug}) via ${res.data.via} (${res.data.delivered})\n`);
+  } else if (cmd === 'spawn') {
+    const t = res.data.tab;
+    process.stdout.write(`Spawned #${t.index} ${t.name} (${t.slug}) [${res.data.agent}] in ${res.data.cwd}\n`);
+  } else if (cmd === 'wait') {
+    process.stdout.write(formatWait(res.data) + '\n');
+  } else if (cmd === 'tag' || cmd === 'untag') {
+    const t = res.data.tab;
+    process.stdout.write(`#${t.index} ${t.name} tags: ${t.tags.length ? t.tags.join(', ') : '(none)'}\n`);
+  } else if (cmd === 'rename') {
+    const t = res.data.tab;
+    process.stdout.write(`Renamed #${t.index} (${t.slug}) to "${t.name}"\n`);
+  } else if (cmd === 'focus') {
+    const t = res.data.tab;
+    process.stdout.write(`Focused #${t.index} ${t.name} (${t.slug})\n`);
+  } else if (cmd === 'close') {
+    const t = res.data.closed;
+    process.stdout.write(`Closed #${t.index} ${t.name} (${t.slug})\n`);
+  }
+}
+
+main();

@@ -46,21 +46,27 @@ function resolveShell() {
 // A GUI-launched app doesn't inherit the shell PATH (it gets /usr/bin:/bin:…);
 // guarantee the common bin dirs so tools (git, gh, agents) resolve — both in
 // our shells and for the main process's own `gh` calls.
-function augmentedPath(current = process.env.PATH) {
-  const extra = [pathJoinHome('.local/bin'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'];
+function augmentedPath(current = process.env.PATH, extraBins = []) {
+  const extra = [...extraBins.filter(Boolean), pathJoinHome('.local/bin'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'];
   return [...new Set([...extra, ...(current ? current.split(':') : [])])].join(':');
 }
 
-function toolEnv() {
-  return { ...process.env, PATH: augmentedPath() };
+function toolEnv(extraBins = []) {
+  return { ...process.env, PATH: augmentedPath(process.env.PATH, extraBins) };
 }
 
-function shellEnv({ slug, updatesDir, agentsDir }) {
+function shellEnv({ slug, role, updatesDir, agentsDir, inboxDir, ctlSocket, ctlToken, promptFile, extraBins = [] }) {
   const env = { ...process.env };
-  env.PATH = augmentedPath(env.PATH);
+  env.PATH = augmentedPath(env.PATH, extraBins);
   env.VIBEDECK_SESSION_SLUG = slug;
+  env.VIBEDECK_ROLE = role === 'orchestrator' ? 'orchestrator' : 'worker';
   if (updatesDir) env.VIBEDECK_UPDATES_DIR = updatesDir;
   if (agentsDir) env.VIBEDECK_AGENTS_DIR = agentsDir; // pi extension registers its session here
+  if (inboxDir) env.VIBEDECK_INBOX_DIR = inboxDir; // pi extension watches for orchestrator messages here
+  if (ctlSocket) env.VIBEDECK_CTL_SOCKET = ctlSocket;
+  if (ctlToken) env.VIBEDECK_CTL_TOKEN = ctlToken;
+  if (role === 'orchestrator' && promptFile) env.VIBEDECK_ORCHESTRATOR_PROMPT_FILE = promptFile;
+  else delete env.VIBEDECK_ORCHESTRATOR_PROMPT_FILE;
   // Let programs (e.g. Claude Code) own the terminal title so VibeDeck can
   // auto-name sessions; suppress oh-my-zsh's idle title churn for our shells.
   env.DISABLE_AUTO_TITLE = 'true';
@@ -81,7 +87,7 @@ function shellEnv({ slug, updatesDir, agentsDir }) {
 // Spawn a login shell in `cwd`. Returns the pty, whether this created the
 // session (always true — nothing is reattached), and the resolved start dir so
 // the caller can settle the shell into the repo dir (see main.js).
-function spawnSession({ slug, cwd, cols, rows, updatesDir, agentsDir }) {
+function spawnSession({ slug, role, cwd, cols, rows, updatesDir, agentsDir, inboxDir, ctlSocket, ctlToken, promptFile, extraBins }) {
   if (!isValidSlug(slug)) throw new Error(`invalid session slug: ${slug}`);
   const startDir = cwd && dirExists(cwd) ? cwd : os.homedir();
   const proc = pty.spawn(resolveShell(), ['-l'], {
@@ -89,7 +95,7 @@ function spawnSession({ slug, cwd, cols, rows, updatesDir, agentsDir }) {
     cols: cols || 80,
     rows: rows || 24,
     cwd: startDir,
-    env: shellEnv({ slug, updatesDir, agentsDir }),
+    env: shellEnv({ slug, role, updatesDir, agentsDir, inboxDir, ctlSocket, ctlToken, promptFile, extraBins }),
   });
   return { proc, isNew: true, startDir };
 }

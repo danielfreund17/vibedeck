@@ -19,6 +19,9 @@ contextBridge.exposeInMainWorld('api', {
   clipReadImage: () => ipcRenderer.invoke('clipboard:readImage'),
   openExternalUrl: (url) => ipcRenderer.invoke('shell:openExternalUrl', url),
   setAttentionCount: (n) => ipcRenderer.send('attention:count', n),
+  syncRuntime: (snapshot) => ipcRenderer.send('runtime:sync', snapshot),
+  orchestratorInfo: () => ipcRenderer.invoke('orchestrator:info'),
+  replyOrchestratorCommand: (id, result) => ipcRenderer.send('orchestrator:reply', { id, result }),
 
   saveSnapshot: () => ipcRenderer.invoke('snapshot:save'),
   listSnapshots: () => ipcRenderer.invoke('snapshot:list'),
@@ -27,12 +30,15 @@ contextBridge.exposeInMainWorld('api', {
   startSession: (opts) => ipcRenderer.invoke('session:start', opts),
   killSession: (slug, ptyId) => ipcRenderer.invoke('session:kill', { slug, ptyId }),
   writeSession: (ptyId, data) => ipcRenderer.send('session:write', { ptyId, data }),
+  runCommand: (ptyId, command) => ipcRenderer.send('session:runCommand', { ptyId, command }),
   resizeSession: (ptyId, cols, rows) => ipcRenderer.send('session:resize', { ptyId, cols, rows }),
 
   onData: (cb) => ipcRenderer.on('session:data', (_e, payload) => cb(payload)),
   onExit: (cb) => ipcRenderer.on('session:exit', (_e, payload) => cb(payload)),
+  onAgentsObserved: (cb) => ipcRenderer.on('agents:observed', (_e, payload) => cb(payload)),
   onWorkRefs: (cb) => ipcRenderer.on('work:refs', (_e, payload) => cb(payload)),
   onWorkTickets: (cb) => ipcRenderer.on('work:tickets', (_e, payload) => cb(payload)),
   onWorkPrs: (cb) => ipcRenderer.on('work:prs', (_e, payload) => cb(payload)),
+  onOrchestratorCommand: (cb) => ipcRenderer.on('orchestrator:command', (_e, payload) => cb(payload)),
   onMenu: (cb) => ipcRenderer.on('menu-action', (_e, action) => cb(action)),
 });

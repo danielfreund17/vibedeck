@@ -34,14 +34,43 @@ function readSnapshot(userDataDir, name) {
   }
 }
 
+// Walk recent snapshots newest-first to recover the last known agent per slug.
+// Used when building a new snapshot so tabs whose shells weren't opened yet
+// don't lose their agent mapping.
+function loadLastKnownAgents(userDataDir, maxSnapshots = 15) {
+  const bySlug = {};
+  const entries = snap.sortSnapshotNames(listSnapshotNames(userDataDir)).slice(0, maxSnapshots);
+  for (const { name } of entries) {
+    const data = readSnapshot(userDataDir, name);
+    if (!data) continue;
+    for (const repo of data.repos || []) {
+      for (const session of repo.sessions || []) {
+        if (session.agent && !bySlug[session.slug]) bySlug[session.slug] = session.agent;
+      }
+    }
+  }
+  return bySlug;
+}
+
 // Snapshot the persisted layout + the agents live in `shells` ([{ slug, pid }]).
 // Never writes an empty snapshot: one taken right after launch (before
 // restoring) must not shadow a good one.
 function takeSnapshot(userDataDir, shells, trigger) {
   const { agents: agentsBySlug, unidentified } = agents.discoverAgents(shells, agentRegistryDir(userDataDir));
-  const snapshot = snap.buildSnapshot({ state: state.loadState(userDataDir), agentsBySlug, trigger });
+  const liveShellSlugs = new Set(shells.map((s) => s.slug));
+  const previousAgentsBySlug = loadLastKnownAgents(userDataDir);
+  const snapshot = snap.buildSnapshot({
+    state: state.loadState(userDataDir),
+    agentsBySlug,
+    previousAgentsBySlug,
+    liveShellSlugs,
+    trigger,
+  });
+  const liveAgentCount = Object.keys(agentsBySlug).length;
   const result = { saved: false, trigger, agentCount: snapshot.agentCount, unidentified: unidentified.length, name: null };
-  if (snapshot.agentCount === 0) return result;
+  // Never write a snapshot when nothing is actually running right now (e.g.
+  // right after launch before restoring), so it can't shadow a real snapshot.
+  if (liveAgentCount === 0 || snapshot.agentCount === 0) return result;
 
   const dir = snapshotsDir(userDataDir);
   fs.mkdirSync(dir, { recursive: true });
@@ -84,6 +113,7 @@ module.exports = {
   agentRegistryDir,
   listSnapshotNames,
   readSnapshot,
+  loadLastKnownAgents,
   takeSnapshot,
   snapshotSummaries,
   planSnapshotRestore,
