@@ -11,6 +11,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createControlServer } = require('../src/control-server');
+const { createTabIndex } = require('../src/tab-index');
 const orch = require('../src/orchestrator');
 const transcript = require('../src/transcript');
 
@@ -40,11 +41,25 @@ function makeHarness() {
   fs.writeFileSync(
     piTranscript,
     [
-      JSON.stringify({ type: 'message', timestamp: '2026-10-26T10:00:00Z', message: { role: 'user', content: [{ type: 'text', text: 'Investigate flaky retry' }] } }),
+      JSON.stringify({ type: 'message', timestamp: '2026-10-26T10:00:00Z', message: { role: 'user', content: [{ type: 'text', text: 'Investigate flaky retry on https://chat.example/thread/998877' }] } }),
       JSON.stringify({
         type: 'message',
         timestamp: '2026-10-26T10:00:05Z',
         message: { role: 'assistant', content: [{ type: 'text', text: 'Found a missing await in retry loop.' }] },
+      }),
+    ].join('\n') + '\n',
+    'utf8'
+  );
+
+  const stoppedTranscript = path.join(root, 'w3-stopped.jsonl');
+  fs.writeFileSync(
+    stoppedTranscript,
+    [
+      JSON.stringify({ type: 'message', timestamp: '2026-10-25T15:00:00Z', message: { role: 'user', content: [{ type: 'text', text: 'Investigate invoice PDF font rendering bug' }] } }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: '2026-10-25T15:02:00Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Switched PDF renderer to embed fallback fonts.' }] },
       }),
     ].join('\n') + '\n',
     'utf8'
@@ -60,6 +75,17 @@ function makeHarness() {
           { id: 'sa-king', slug: 'tg_king_a', role: 'orchestrator', name: 'Orchestrator', cwd: scopeADir, tags: [], tickets: [], prs: [] },
           { id: 'sa-1', slug: 'tg_w1', role: 'worker', name: 'Retry bug', cwd: scopeADir, tags: ['in progress'], tickets: [], prs: ['https://github.com/acme/api/pull/42'] },
           { id: 'sa-2', slug: 'tg_w2', role: 'worker', name: 'Claude refactor', cwd: scopeADir, tags: [], tickets: [], prs: [] },
+          {
+            id: 'sa-stopped',
+            slug: 'tg_stopped',
+            role: 'worker',
+            name: 'Invoice PDF fix',
+            cwd: scopeADir,
+            tags: ['needs QA'],
+            tickets: [],
+            prs: [],
+            lastAgent: { kind: 'pi', sessionId: 'pi-stopped', cwd: scopeADir, sessionFile: stoppedTranscript, flags: [] },
+          },
         ],
       },
       {
@@ -95,6 +121,7 @@ function makeHarness() {
     tg_w2: { kind: 'claude', pid: 2002, sessionId: 'cl-sess-2', cwd: scopeADir, sessionFile: null, flags: [] },
   };
 
+  const tabIndex = createTabIndex({ indexDir: path.join(root, 'tab-index'), snapshotsDir: path.join(root, 'snapshots') });
   const rendererCalls = [];
   const server = createControlServer({
     socketPath: orch.controlSocketPath(root),
@@ -108,9 +135,10 @@ function makeHarness() {
     getWorkSnapshot: () => ({
       tickets: {},
       statuses: {
-        'https://github.com/acme/api/pull/42': { repo: 'acme/api', number: 42, state: 'OPEN', isDraft: false, checks: 'FAILURE', reviewDecision: null },
+        'https://github.com/acme/api/pull/42': { repo: 'acme/api', number: 42, title: 'Fix retry await', state: 'OPEN', isDraft: false, checks: 'FAILURE', reviewDecision: null },
       },
     }),
+    tabIndex,
     discoverAgentsFn: () => ({ agents: discovered, unidentified: [] }),
     requestRenderer: async (action, params) => {
       rendererCalls.push({ action, params });
@@ -165,12 +193,16 @@ test('control server and vibedeck-ctl should enforce scope isolation and report 
     assert.equal(res.code, 0, res.stderr);
     const data = JSON.parse(res.stdout);
     assert.equal(data.scope.name, 'acme-api');
-    assert.equal(data.workers.length, 2, 'only workers in scope A, excluding self and scope B');
+    assert.equal(data.workers.length, 3, 'only workers in scope A, excluding self and scope B');
     assert.equal(data.workers[0].name, 'Retry bug');
     assert.equal(data.workers[0].state, 'working');
     assert.equal(data.workers[0].work.prs[0].checks, 'FAILURE');
     assert.equal(data.workers[1].name, 'Claude refactor');
     assert.equal(data.workers[1].state, 'idle');
+    assert.equal(data.workers[2].name, 'Invoice PDF fix');
+    assert.equal(data.workers[2].state, 'stopped');
+    assert.equal(data.workers[2].agent.kind, 'pi', 'stopped tab retains saved lastAgent');
+    assert.equal(data.workers[2].agent.live, false);
 
     // Scope B tab cannot be targeted from Scope A.
     const cross = await runCtl(['read', 'tg_other', '--json'], h.envFor('tg_king_a'));
@@ -215,6 +247,42 @@ test('vibedeck-ctl read should return transcript turns for pi and terminal tail 
     assert.equal(clRead.code, 0, clRead.stderr);
     const clData = JSON.parse(clRead.stdout);
     assert.deepEqual(clData.terminalTail, ['Ready for next task.', '$ ']);
+
+    // Stopped tab is still readable via its saved lastAgent transcript + --grep!
+    const stoppedRead = await runCtl(['read', 'Invoice PDF', '--grep', 'fallback fonts', '--json'], h.envFor('tg_king_a'));
+    assert.equal(stoppedRead.code, 0, stoppedRead.stderr);
+    const stoppedData = JSON.parse(stoppedRead.stdout);
+    assert.equal(stoppedData.totalMatches, 1);
+    assert.match(stoppedData.turns.find((t) => t.matched).text, /fallback fonts/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('vibedeck-ctl brief and search should give zero-LLM awareness across live and stopped tabs', async () => {
+  const h = makeHarness();
+  await h.server.start();
+  try {
+    const brief = await runCtl(['brief', '--json'], h.envFor('tg_king_a'));
+    assert.equal(brief.code, 0, brief.stderr);
+    const briefData = JSON.parse(brief.stdout);
+    assert.equal(briefData.workers.length, 3);
+    assert.match(briefData.workers[0].card.goal, /Investigate flaky retry/);
+    assert.match(briefData.workers[0].card.lastAssistant, /missing await/);
+    assert.match(briefData.workers[2].card.goal, /invoice PDF font/i);
+    assert.match(briefData.workers[2].card.lastAssistant, /fallback fonts/i);
+
+    const searchUrl = await runCtl(['search', '998877', '--json'], h.envFor('tg_king_a'));
+    assert.equal(searchUrl.code, 0, searchUrl.stderr);
+    const urlRes = JSON.parse(searchUrl.stdout);
+    assert.equal(urlRes.totalMatches, 1);
+    assert.equal(urlRes.results[0].tab.slug, 'tg_w1');
+
+    const searchStopped = await runCtl(['search', 'fallback fonts', '--json'], h.envFor('tg_king_a'));
+    assert.equal(searchStopped.code, 0, searchStopped.stderr);
+    const stopRes = JSON.parse(searchStopped.stdout);
+    assert.equal(stopRes.totalMatches, 1);
+    assert.equal(stopRes.results[0].tab.slug, 'tg_stopped');
   } finally {
     h.cleanup();
   }

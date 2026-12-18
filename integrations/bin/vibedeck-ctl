@@ -6,8 +6,10 @@
 // identically from pi, Claude Code, or any shell running inside VibeDeck.
 //
 // Usage:
+//   vibedeck-ctl brief [--json]
+//   vibedeck-ctl search <query> [--regex] [--archived] [--limit N] [--json]
 //   vibedeck-ctl status [--json]
-//   vibedeck-ctl read <target> [--turns N] [--tools] [--terminal] [--lines N] [--json]
+//   vibedeck-ctl read <target> [--turns N] [--tools] [--grep PATTERN] [--regex] [--around TURN] [--context N] [--terminal] [--lines N] [--json]
 //   vibedeck-ctl send <target> [<message>] [--stdin] [--follow-up|--steer|--pty] [--force] [--start] [--json]
 //   vibedeck-ctl spawn [--name NAME] [--agent pi|claude|shell] [--cwd DIR] [--tag TAG ...] [--prompt TEXT|--stdin] [--json]
 //   vibedeck-ctl wait [target ...] [--timeout SECS] [--all] [--json]
@@ -24,8 +26,10 @@ const net = require('node:net');
 const HELP = `usage: vibedeck-ctl <command> [options]
 
 Commands (scoped to the current VibeDeck horizontal scope):
-  status                         List all worker tabs, agent state, tags, PRs and tickets
-  read <target>                  Read a tab's recent agent turns and/or terminal output
+  brief                          Rich overview of every worker tab (goal, latest outcome, titles, files)
+  search <query>                 Fast full-history search across all tabs in this scope (--regex, --archived)
+  status                         Compact status line for every worker tab
+  read <target>                  Read a tab's turns, --grep <pattern>, --around <turn>, or --terminal
   send <target> <message>        Send a prompt or command to a worker tab (or --stdin)
   spawn [options]                Create and start a new worker tab in this scope
   wait [target ...]              Wait until targeted worker(s) finish, ask input, or exit
@@ -70,6 +74,12 @@ function parseFlags(argv) {
     else if (a === '--force') flags.force = true;
     else if (a === '--start') flags.startIfStopped = true;
     else if (a === '--all') flags.all = true;
+    else if (a === '--regex' || a === '-E') flags.regex = true;
+    else if (a === '--archived') flags.archived = true;
+    else if (a === '--grep' && argv[i + 1] != null) flags.grep = argv[++i];
+    else if (a === '--around' && argv[i + 1] != null) flags.around = Number(argv[++i]);
+    else if (a === '--context' && argv[i + 1] != null) flags.context = Number(argv[++i]);
+    else if (a === '--limit' && argv[i + 1] != null) flags.limit = Number(argv[++i]);
     else if (a === '--turns' && argv[i + 1] != null) flags.turns = Number(argv[++i]);
     else if (a === '--lines' && argv[i + 1] != null) flags.lines = Number(argv[++i]);
     else if (a === '--timeout' && argv[i + 1] != null) flags.timeout = Number(argv[++i]);
@@ -125,11 +135,29 @@ function rpc(action, params) {
   });
 }
 
-function formatWorkBrief(work) {
+function clip(text, max) {
+  const s = String(text || '').trim();
+  return !max || s.length <= max ? s : `${s.slice(0, Math.max(0, max - 1))}…`;
+}
+
+function relativeAge(iso) {
+  if (!iso) return '';
+  const ms = Date.now() - new Date(iso).getTime();
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  const mins = Math.round(ms / 60000);
+  if (mins < 2) return 'just now';
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 48) return `${hrs}h ago`;
+  return `${Math.round(hrs / 24)}d ago`;
+}
+
+function formatWorkBrief(work, { includeTitles = false } = {}) {
   const parts = [];
   for (const t of work?.tickets || []) {
     const st = t.state ? `:${t.state}` : '';
-    parts.push(`${t.label}${st}`);
+    const title = includeTitles && t.title ? ` "${clip(t.title, 48)}"` : '';
+    parts.push(`${t.label}${st}${title}`);
   }
   for (const pr of work?.prs || []) {
     const label = pr.repo && pr.number ? `${pr.repo.split('/').pop()}#${pr.number}` : pr.url;
@@ -141,9 +169,15 @@ function formatWorkBrief(work) {
     else if (pr.checks === 'SUCCESS') bits.push('CI:ok');
     if (pr.reviewDecision === 'CHANGES_REQUESTED') bits.push('changes-requested');
     else if (pr.reviewDecision === 'APPROVED') bits.push('approved');
-    parts.push(bits.length ? `${label}(${bits.join(',')})` : label);
+    const title = includeTitles && pr.title ? ` "${clip(pr.title, 48)}"` : '';
+    parts.push((bits.length ? `${label}(${bits.join(',')})` : label) + title);
   }
   return parts.join(', ');
+}
+
+function agentTag(w) {
+  if (!w.agent) return w.live ? 'shell' : 'stopped';
+  return w.agent.live === false ? `${w.agent.kind}:saved` : w.agent.kind;
 }
 
 function formatStatus(data) {
@@ -153,37 +187,81 @@ function formatStatus(data) {
     return lines.join('\n');
   }
   for (const w of data.workers) {
-    const agentStr = w.agent ? w.agent.kind : w.live ? 'shell' : 'stopped';
     const flags = [];
     if (w.attention) flags.push(`ATTN:${w.attention.kind}${w.attention.detail ? `(${w.attention.detail})` : ''}`);
     if (w.viewing) flags.push('viewing');
     if (w.tags?.length) flags.push(`tags:[${w.tags.join(', ')}]`);
-    const work = formatWorkBrief(w.work);
+    const work = formatWorkBrief(w.work, { includeTitles: false });
     if (work) flags.push(`work:[${work}]`);
     const extra = flags.length ? `  ${flags.join('  ')}` : '';
-    lines.push(`  #${w.index} [${w.state}/${agentStr}] ${w.name} (${w.slug})${extra}`);
+    lines.push(`  #${w.index} [${w.state}/${agentTag(w)}] ${w.name} (${w.slug})${extra}`);
+  }
+  return lines.join('\n');
+}
+
+function formatBrief(data) {
+  const lines = [`Scope brief: ${data.scope.name} (${data.scope.cwd}) — ${data.workers.length} worker tab(s)`];
+  if (!data.workers.length) {
+    lines.push('  (no worker tabs yet)');
+    return lines.join('\n');
+  }
+  for (const w of data.workers) {
+    const age = relativeAge(w.card?.lastMessageAt);
+    const meta = [];
+    if (age) meta.push(age);
+    if (w.card?.turnCount) meta.push(`${w.card.turnCount} turns`);
+    if (w.attention) meta.push(`ATTN:${w.attention.kind}${w.attention.detail ? `(${w.attention.detail})` : ''}`);
+    if (w.tags?.length) meta.push(`tags:[${w.tags.join(', ')}]`);
+    lines.push(`\n#${w.index} [${w.state}/${agentTag(w)}] ${w.name} (${w.slug})${meta.length ? ` — ${meta.join(' · ')}` : ''}`);
+    const work = formatWorkBrief(w.work, { includeTitles: true });
+    if (work) lines.push(`  work: ${work}`);
+    if (w.card?.goal) lines.push(`  goal: ${w.card.goal}`);
+    if (w.card?.lastAssistant) lines.push(`  latest: ${w.card.lastAssistant}`);
+    if (w.card?.editedFiles?.length) lines.push(`  files: ${w.card.editedFiles.join(', ')}`);
+  }
+  return lines.join('\n');
+}
+
+function formatSearch(data) {
+  const header = `Search "${data.query}" in ${data.scope.name}: ${data.totalMatches} matching tab(s) (searched ${data.searchedTabs})`;
+  if (!data.results.length) return `${header}\n  (no matches — try broader terms, --regex "a|b", or --archived)`;
+  const lines = [header];
+  for (const r of data.results) {
+    const ref = r.tab.archived ? `[archived/${r.tab.agent || 'tab'}]` : `#${r.tab.index} [${r.tab.state}/${r.tab.agent || 'tab'}]`;
+    const age = relativeAge(r.card?.lastMessageAt);
+    const tags = r.tab.tags?.length ? `  tags:[${r.tab.tags.join(', ')}]` : '';
+    lines.push(`\n${ref} ${r.tab.name} (${r.tab.slug})  score:${r.score}${age ? `  ${age}` : ''}${tags}`);
+    if (r.card?.goal) lines.push(`  goal: ${clip(r.card.goal, 180)}`);
+    for (const mh of r.metaHits) lines.push(`  hit(${mh})`);
+    for (const sn of r.snippets) {
+      const ts = sn.timestamp ? ` ${sn.timestamp.slice(0, 16)}` : '';
+      lines.push(`  turn #${sn.turnIndex} [${sn.role}${ts}]: ${sn.excerpt}`);
+    }
   }
   return lines.join('\n');
 }
 
 function formatRead(data) {
   const w = data.tab;
-  const agentStr = w.agent ? `${w.agent.kind} (pid ${w.agent.pid})` : w.live ? 'shell' : 'stopped';
+  const agentStr = w.agent ? `${w.agent.kind}${w.agent.pid ? ` (pid ${w.agent.pid})` : ' (saved transcript)'}` : w.live ? 'shell' : 'stopped';
   const lines = [
     `Tab #${w.index}: ${w.name} (${w.slug})`,
     `State: ${w.state} | Agent: ${agentStr} | CWD: ${w.cwd}`,
   ];
   if (w.tags?.length) lines.push(`Tags: ${w.tags.join(', ')}`);
   if (w.attention) lines.push(`Attention: ${w.attention.kind}${w.attention.detail ? ` — ${w.attention.detail}` : ''}`);
-  const work = formatWorkBrief(w.work);
+  const work = formatWorkBrief(w.work, { includeTitles: true });
   if (work) lines.push(`Work: ${work}`);
 
   if (data.turns?.length) {
-    lines.push('', `--- Recent conversation (${data.turns.length} turns) ---`);
+    const label = data.totalMatches != null ? `Matched turns (${data.totalMatches} total)` : `Recent conversation (${data.turns.length} turns)`;
+    lines.push('', `--- ${label} ---`);
     for (const turn of data.turns) {
       const who = turn.role === 'user' ? 'USER' : 'ASSISTANT';
+      const idx = turn.turnIndex != null ? ` #${turn.turnIndex}` : '';
+      const mark = turn.matched ? ' *' : '';
       const ts = turn.timestamp ? ` (${turn.timestamp})` : '';
-      lines.push(`[${who}${ts}]`);
+      lines.push(`[${who}${idx}${mark}${ts}]`);
       if (turn.text) lines.push(turn.text);
       if (turn.tools?.length) lines.push(`  tools: ${turn.tools.join(' | ')}`);
       else if (turn.toolCount) lines.push(`  (${turn.toolCount} tool call${turn.toolCount === 1 ? '' : 's'})`);
@@ -225,17 +303,25 @@ async function main() {
   let action = cmd;
   let params = {};
 
-  if (cmd === 'status') {
+  if (cmd === 'status' || cmd === 'brief') {
     params = {};
+  } else if (cmd === 'search') {
+    const query = positionals.join(' ').trim();
+    if (!query) die('usage: vibedeck-ctl search <query> [--regex] [--archived] [--limit N]', 2, flags.json);
+    params = { query, regex: Boolean(flags.regex), archived: Boolean(flags.archived), limit: flags.limit };
   } else if (cmd === 'prompt') {
     params = {};
   } else if (cmd === 'read') {
     const target = positionals[0];
-    if (!target) die('usage: vibedeck-ctl read <target> [--turns N] [--tools] [--terminal] [--lines N]', 2, flags.json);
+    if (!target) die('usage: vibedeck-ctl read <target> [--turns N] [--tools] [--grep PATTERN] [--around TURN] [--terminal] [--lines N]', 2, flags.json);
     params = {
       target,
       turns: flags.turns,
       includeTools: Boolean(flags.includeTools),
+      grep: flags.grep,
+      regex: Boolean(flags.regex),
+      around: flags.around,
+      context: flags.context,
       mode: flags.terminal ? 'terminal' : 'auto',
       terminalLines: flags.lines,
     };
@@ -315,6 +401,8 @@ async function main() {
   }
 
   if (cmd === 'status') process.stdout.write(formatStatus(res.data) + '\n');
+  else if (cmd === 'brief') process.stdout.write(formatBrief(res.data) + '\n');
+  else if (cmd === 'search') process.stdout.write(formatSearch(res.data) + '\n');
   else if (cmd === 'read') process.stdout.write(formatRead(res.data) + '\n');
   else if (cmd === 'prompt') process.stdout.write(res.data.prompt);
   else if (cmd === 'send') {

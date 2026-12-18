@@ -146,6 +146,7 @@ function buildRuntimeMirror() {
         tags: Array.isArray(s.tags) ? s.tags : [],
         tickets: Array.isArray(s.tickets) ? s.tickets : [],
         prs: Array.isArray(s.prs) ? s.prs : [],
+        lastAgent: s.lastAgent || null,
       })),
     })),
     activeRepoId: state.activeRepoId,
@@ -611,17 +612,19 @@ async function restoreSnapshot(name, { confirmFirst = true, launchOffer = false 
   await persist();
   render(); // mounts (and so resumes) the active tab first
 
-  // Tabs whose shell is already open (and idle — no agent, per the plan): type it in.
+  // Tabs whose shell is already open (and idle — no agent, per the plan): queue
+  // through runCommand so it waits if scheduleInitialCd is still settling.
   for (const target of live) {
     const entry = terminals.get(target.session.id);
-    if (entry) api.writeSession(entry.ptyId, `${target.command}\r`);
+    if (entry) api.runCommand(entry.ptyId, target.command);
   }
+  const staggerMs = targets.length > 15 ? 1000 : RESTORE_STAGGER_MS;
   let started = live.length;
   for (const target of targets) {
     if (!pendingInitialCommands.has(target.session.id)) continue; // already started
     await ensureTerminal(target.repo, target.session, { background: true });
     started++;
-    await new Promise((r) => setTimeout(r, RESTORE_STAGGER_MS));
+    await new Promise((r) => setTimeout(r, staggerMs));
   }
   mountActive();
   toast(`Restored ${pluralize(started, 'agent session')}.`);
@@ -1315,7 +1318,7 @@ async function openOrchestrator(repoId, { launchAgent = null } = {}) {
     if (!entry) {
       pendingInitialCommands.set(session.id, launchCmd);
     } else if (!activityFor(session.id).agentState) {
-      api.writeSession(entry.ptyId, `${launchCmd}\r`);
+      api.runCommand(entry.ptyId, launchCmd);
     }
   }
   await selectSession(repoId, session.id);
@@ -2440,6 +2443,18 @@ async function init() {
   api.onWorkRefs((payload) => applyWorkRefs(payload));
   api.onWorkTickets((tickets) => applyWorkTickets(tickets));
   api.onWorkPrs((payload) => applyWorkPrs(payload));
+  api.onAgentsObserved((agentsBySlug) => {
+    let changed = false;
+    for (const [slug, agent] of Object.entries(agentsBySlug || {})) {
+      const found = findSessionBySlug(slug);
+      if (!found) continue;
+      if (JSON.stringify(found.session.lastAgent || null) !== JSON.stringify(agent)) {
+        found.session.lastAgent = agent;
+        changed = true;
+      }
+    }
+    if (changed) persistSoon();
+  });
   api.onOrchestratorCommand(async ({ id, action, params }) => {
     try {
       const data = await handleOrchestratorCommand(action, params || {});

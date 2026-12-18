@@ -30,10 +30,12 @@ contextBridge.exposeInMainWorld('api', {
   startSession: (opts) => ipcRenderer.invoke('session:start', opts),
   killSession: (slug, ptyId) => ipcRenderer.invoke('session:kill', { slug, ptyId }),
   writeSession: (ptyId, data) => ipcRenderer.send('session:write', { ptyId, data }),
+  runCommand: (ptyId, command) => ipcRenderer.send('session:runCommand', { ptyId, command }),
   resizeSession: (ptyId, cols, rows) => ipcRenderer.send('session:resize', { ptyId, cols, rows }),
 
   onData: (cb) => ipcRenderer.on('session:data', (_e, payload) => cb(payload)),
   onExit: (cb) => ipcRenderer.on('session:exit', (_e, payload) => cb(payload)),
+  onAgentsObserved: (cb) => ipcRenderer.on('agents:observed', (_e, payload) => cb(payload)),
   onWorkRefs: (cb) => ipcRenderer.on('work:refs', (_e, payload) => cb(payload)),
   onWorkTickets: (cb) => ipcRenderer.on('work:tickets', (_e, payload) => cb(payload)),
   onWorkPrs: (cb) => ipcRenderer.on('work:prs', (_e, payload) => cb(payload)),

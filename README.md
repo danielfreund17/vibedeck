@@ -30,8 +30,9 @@ When a project has ten tabs running in parallel, you want one place that sees th
 
 It's a normal terminal running **pi**, **Claude Code**, or any agent you prefer — wired to VibeDeck over a local, token-authenticated Unix socket (`vibedeck-ctl`, automatically on `PATH` inside VibeDeck):
 
-- **Full scope status** — `vibedeck-ctl status` lists every worker tab in the same scope: index, name, tags, live agent (`pi` / `claude` / shell), state (`working` / `idle` / `waiting` / `stopped`), attention reason, PRs + CI + review state, and tickets.
-- **Inspect any tab** — `vibedeck-ctl read <target>` reads clean recent turns from that tab's `pi` / Claude Code `.jsonl` transcript (plus ANSI-stripped terminal tail for plain shells or prompts).
+- **Rich scope brief** — `vibedeck-ctl brief` gives a one-shot dossier of every worker tab (live **and** stopped): its goal, latest conclusion, tags, attention, ticket titles, PR titles + CI/review state, and recently edited files — built deterministically from an incremental stripped transcript index (zero extra LLM calls).
+- **Instant full-history search** — `vibedeck-ctl search <query> [--regex] [--archived]` searches across all tabs in the scope (names, tags, ticket/PR titles, URLs, and full conversation history) in milliseconds, returning ranked tabs with turn numbers and snippets.
+- **Inspect any tab** — `vibedeck-ctl read <target> [--grep PATTERN] [--around TURN] [--terminal]` reads recent turns, jumps straight to a matching turn in a long session (even on stopped tabs), or reads the ANSI-stripped terminal tail.
 - **Trigger & reply** — `vibedeck-ctl send <target> <message>` sends instructions to a worker tab:
   - for **`pi` tabs** (with the companion extension), messages go through native `pi.sendUserMessage()` (`--follow-up` or `--steer`), even while `pi` is busy;
   - for **Claude Code** and plain shells, messages are sent idle-safely via bracketed paste (refusing if the tab is busy, waiting on a prompt, or currently focused by you unless `--force` is passed).

@@ -87,6 +87,7 @@ function createControlServer({
   liveShells, // () => [{ slug, pid, ptyId }]
   getPtyBySlug, // (slug) => { proc, ptyId, ring } | null
   getWorkSnapshot, // () => workTracker.snapshot()
+  tabIndex = null, // createTabIndex({ indexDir, snapshotsDir })
   requestRenderer, // async (action, params) => result
   discoverAgentsFn = agents.discoverAgents,
   log = console,
@@ -130,30 +131,34 @@ function createControlServer({
       if (session.role === 'orchestrator' || session.slug === caller.slug) continue;
       workerIndex++;
       const shellInfo = liveBySlug.get(session.slug) || null;
-      const agent = discovered[session.slug] || null;
+      const liveAgent = discovered[session.slug] || null;
+      const savedAgent = session.lastAgent || tabIndex?.fallbackAgentForSlug(session.slug) || null;
+      const effectiveAgent = liveAgent || savedAgent;
       const act = activityMap[session.id] || {};
-      const state = deriveTabState({ live: Boolean(shellInfo), agent, runtimeState: act.agentState || null });
+      const state = deriveTabState({ live: Boolean(shellInfo), agent: liveAgent, runtimeState: act.agentState || null });
       workers.push({
         index: workerIndex,
         id: session.id,
         slug: session.slug,
         name: session.name,
-        cwd: agent?.cwd || session.cwd || scope.cwd,
+        cwd: effectiveAgent?.cwd || session.cwd || scope.cwd,
         tags: Array.isArray(session.tags) ? session.tags : [],
         live: Boolean(shellInfo),
+        agentLive: Boolean(liveAgent),
         active: session.id === activeSid,
         viewing: scopeFocused && session.id === activeSid,
         busy: Boolean(act.busy),
         state,
         attention: act.attention || null,
         lastOutputAt: act.lastOutput || null,
-        agent: agent
+        agent: effectiveAgent
           ? {
-              kind: agent.kind,
-              pid: agent.pid,
-              sessionId: agent.sessionId,
-              cwd: agent.cwd,
-              sessionFile: agent.sessionFile || null,
+              kind: effectiveAgent.kind,
+              pid: liveAgent ? liveAgent.pid : null,
+              sessionId: effectiveAgent.sessionId,
+              cwd: effectiveAgent.cwd,
+              sessionFile: effectiveAgent.sessionFile || null,
+              live: Boolean(liveAgent),
             }
           : null,
         work: summarizeWork(session, workSnap),
@@ -286,6 +291,57 @@ function createControlServer({
       return { ok: true, data: view };
     }
 
+    if (action === 'brief') {
+      const workers = view.workers.map((w) => {
+        const idxRes = tabIndex && w.agent?.sessionFile ? tabIndex.getIndex(w.agent.sessionFile) : null;
+        const card = idxRes?.record?.card
+          ? {
+              goal: idxRes.record.card.goal,
+              recentUserPrompts: idxRes.record.card.recentUserPrompts,
+              lastAssistant: idxRes.record.card.lastAssistant,
+              turnCount: idxRes.record.card.turnCount,
+              lastMessageAt: idxRes.record.card.lastMessageAt,
+              editedFiles: idxRes.record.card.editedFiles.slice(-6),
+              urlCount: idxRes.record.card.urls.length,
+            }
+          : null;
+        return { ...w, card };
+      });
+      return { ok: true, data: { scope: view.scope, caller: view.caller, workers } };
+    }
+
+    if (action === 'search') {
+      if (!tabIndex) return { ok: false, code: 'UNAVAILABLE', error: 'tab index is not enabled' };
+      const query = String(params.query || '').trim();
+      if (!query) return { ok: false, code: 'INVALID_INPUT', error: 'search query cannot be empty' };
+      const candidates = [...view.workers];
+      if (params.archived) {
+        const openSlugs = new Set([view.caller.slug, ...view.workers.map((w) => w.slug)]);
+        candidates.push(...tabIndex.archivedTabsForScope(view.scope, openSlugs));
+      }
+      const entries = candidates.map((tab) => {
+        const res = tab.agent?.sessionFile ? tabIndex.getIndex(tab.agent.sessionFile) : null;
+        return { tab, record: res?.record || null };
+      });
+      const found = tabIndex.searchTabs(entries, {
+        query,
+        regex: Boolean(params.regex),
+        limit: params.limit,
+      });
+      if (found.error) return { ok: false, code: 'INVALID_INPUT', error: found.error };
+      return {
+        ok: true,
+        data: {
+          scope: view.scope,
+          query,
+          regex: Boolean(params.regex),
+          searchedTabs: entries.length,
+          totalMatches: found.totalMatches,
+          results: found.results,
+        },
+      };
+    }
+
     if (action === 'read') {
       const resolved = orch.resolveTargetTab(view.workers, params.target);
       if (resolved.error) return { ok: false, code: 'TARGET_ERROR', error: resolved.error, details: resolved.matches };
@@ -296,7 +352,25 @@ function createControlServer({
 
       let turns = [];
       let transcriptError = null;
-      if (mode !== 'terminal' && tab.agent?.sessionFile) {
+      let totalMatches = null;
+      if (params.grep && tab.agent?.sessionFile && tabIndex) {
+        const res = tabIndex.grepTab(tab.agent.sessionFile, {
+          pattern: params.grep,
+          regex: Boolean(params.regex),
+          context: params.context ?? 1,
+          limit: turnsLimit,
+        });
+        if (res.error) return { ok: false, code: 'INVALID_INPUT', error: res.error };
+        turns = res.turns;
+        totalMatches = res.totalMatches;
+      } else if (params.around != null && tab.agent?.sessionFile && tabIndex) {
+        const res = tabIndex.readAround(tab.agent.sessionFile, {
+          around: params.around,
+          radius: params.context ?? 4,
+        });
+        turns = res.turns;
+        transcriptError = res.error || null;
+      } else if (mode !== 'terminal' && tab.agent?.sessionFile) {
         const res = transcript.readTranscriptTail(tab.agent.sessionFile, {
           maxTurns: turnsLimit,
           includeTools: Boolean(params.includeTools),
@@ -306,7 +380,10 @@ function createControlServer({
       }
 
       const ptyEntry = getPtyBySlug ? getPtyBySlug(tab.slug) : null;
-      const includeTerminal = mode === 'terminal' || !turns.length || tab.state === 'waiting' || Boolean(params.includeTerminal);
+      const includeTerminal =
+        !params.grep &&
+        params.around == null &&
+        (mode === 'terminal' || !turns.length || tab.state === 'waiting' || Boolean(params.includeTerminal));
       const terminalTail = includeTerminal && ptyEntry?.ring ? ptyEntry.ring.tailLines(terminalLines) : [];
 
       return {
@@ -314,6 +391,7 @@ function createControlServer({
         data: {
           tab,
           turns,
+          totalMatches,
           transcriptError,
           terminalTail,
         },
@@ -357,8 +435,8 @@ function createControlServer({
         return { ok: false, code: 'TAB_STOPPED', error: `tab #${tab.index} (“${tab.name}”) shell is not live` };
       }
 
-      // 1. Prefer native pi inbox when target is a pi agent (works even while working!).
-      if (tab.agent?.kind === 'pi' && mode !== 'pty') {
+      // 1. Prefer native pi inbox when target is a live pi agent (works even while working!).
+      if (tab.agent?.live && tab.agent.kind === 'pi' && mode !== 'pty') {
         const deliverAs = mode === 'steer' ? 'steer' : 'followUp';
         const ack = await tryPiInboxSend(tab.agent.pid, {
           text: message,
@@ -397,7 +475,7 @@ function createControlServer({
         };
       }
 
-      await writeToPty(ptyEntry, message, { isAgent: Boolean(tab.agent) });
+      await writeToPty(ptyEntry, message, { isAgent: Boolean(tab.agent?.live) });
       return {
         ok: true,
         data: { tab: { index: tab.index, slug: tab.slug, name: tab.name }, via: 'pty', delivered: 'pty' },

@@ -12,6 +12,7 @@ const store = require('./snapshot-store');
 const { createWorkTracker } = require('./work-tracker');
 const orch = require('./orchestrator');
 const transcript = require('./transcript');
+const { createTabIndex } = require('./tab-index');
 const { createControlServer } = require('./control-server');
 
 // Keep dev (`npm start`) and the packaged .app pointed at the same state/config.
@@ -42,6 +43,10 @@ function agentInboxDir() {
   return orch.agentInboxDir(userDataDir());
 }
 
+function tabIndexDir() {
+  return path.join(userDataDir(), 'tab-index');
+}
+
 // Packaged builds unpack integrations/bin next to app.asar so vibedeck-ctl and
 // vibedeck-attach are directly executable on PATH inside every VibeDeck shell.
 function bundledBinDir() {
@@ -64,9 +69,32 @@ function localConfigDir() {
 let workTracker = null;
 
 // ---- scope orchestrator control server (see control-server.js) ----
+let tabIndex = null;
 let controlServer = null;
 let runtimeState = null;
 const pendingRendererRequests = new Map();
+const lastObservedAgents = new Map(); // slug -> serialized signature, to avoid noisy IPC
+
+function reportObservedAgents(agentsBySlug) {
+  const delta = {};
+  let changed = false;
+  for (const [slug, a] of Object.entries(agentsBySlug || {})) {
+    const clean = {
+      kind: a.kind,
+      sessionId: a.sessionId,
+      sessionFile: a.sessionFile || null,
+      cwd: a.cwd,
+      flags: Array.isArray(a.flags) ? a.flags : [],
+    };
+    const sig = JSON.stringify(clean);
+    if (lastObservedAgents.get(slug) !== sig) {
+      lastObservedAgents.set(slug, sig);
+      delta[slug] = clean;
+      changed = true;
+    }
+  }
+  if (changed) sendToRenderer('agents:observed', delta);
+}
 
 function sendToRenderer(channel, payload) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
@@ -244,30 +272,44 @@ function shellIntegrationScript() {
 }
 
 // After a session's shell settles at its first prompt (output goes quiet), cd it
-// into the repo. `builtin cd` bypasses shell `cd` wrappers (e.g. RVM's), and
-// waiting for quiet avoids racing shell startup.
-function scheduleInitialCd(proc, dir, initialCommand) {
+// into the repo and run any initial command. Queued commands (e.g. from snapshot
+// restore arriving while the active tab's shell is still booting) flush cleanly
+// right after init instead of racing with shell startup.
+function scheduleInitialCd(entry, dir, initialCommand) {
+  const { proc } = entry;
   const quoted = `'${String(dir).replace(/'/g, `'\\''`)}'`;
   let timer = null;
+  let maxTimer = null;
   let done = false;
+
+  const finish = () => {
+    if (done) return;
+    done = true;
+    if (timer) clearTimeout(timer);
+    if (maxTimer) clearTimeout(maxTimer);
+    try {
+      sub.dispose();
+    } catch {
+      /* noop */
+    }
+    const cmds = [];
+    if (initialCommand) cmds.push(initialCommand);
+    if (entry.queuedCommands?.length) cmds.push(...entry.queuedCommands.splice(0));
+    try {
+      const then = cmds.length ? ` && ${cmds.join(' && ')}` : '';
+      proc.write(`${shellIntegrationScript()}\rbuiltin cd -- ${quoted}; clear${then}\r`);
+    } catch {
+      /* pty gone */
+    }
+    entry.initDone = true;
+  };
+
   const sub = proc.onData(() => {
     if (done) return;
     if (timer) clearTimeout(timer);
-    timer = setTimeout(() => {
-      done = true;
-      try {
-        const then = initialCommand ? ` && ${initialCommand}` : '';
-        proc.write(`${shellIntegrationScript()}\rbuiltin cd -- ${quoted} && clear${then}\r`);
-      } catch {
-        /* pty gone */
-      }
-      try {
-        sub.dispose();
-      } catch {
-        /* noop */
-      }
-    }, 700);
+    timer = setTimeout(finish, 900);
   });
+  maxTimer = setTimeout(finish, 6000);
 }
 
 // A native menu owns the app shortcuts. Menu accelerators are handled before
@@ -338,6 +380,7 @@ app.whenReady().then(() => {
     registryDir: agentRegistryDir(),
     liveShells,
     send: sendToRenderer,
+    onAgentsObserved: reportObservedAgents,
     env: shell.toolEnv(extraBins),
   });
   workTracker.start();
@@ -346,6 +389,10 @@ app.whenReady().then(() => {
   } catch (error) {
     console.error('[vibedeck] failed to write orchestrator prompt:', error);
   }
+  tabIndex = createTabIndex({
+    indexDir: tabIndexDir(),
+    snapshotsDir: store.snapshotsDir(userDataDir()),
+  });
   controlServer = createControlServer({
     socketPath: orch.controlSocketPath(userDataDir()),
     configDir: localConfigDir(),
@@ -355,6 +402,7 @@ app.whenReady().then(() => {
     liveShells,
     getPtyBySlug,
     getWorkSnapshot: () => workTracker?.snapshot() || null,
+    tabIndex,
     requestRenderer,
   });
   controlServer.start().catch((error) => console.error('[vibedeck] control server failed:', error));
@@ -586,7 +634,8 @@ ipcMain.handle('session:start', (_e, { slug, role, cwd, cols, rows, initialComma
   });
   const ptyId = crypto.randomUUID();
   const ring = transcript.createRingBuffer();
-  ptys.set(ptyId, { proc, slug, ring });
+  const entry = { proc, slug, ring, initDone: !isNew, queuedCommands: [] };
+  ptys.set(ptyId, entry);
 
   proc.onData((data) => {
     ring.append(data);
@@ -605,7 +654,7 @@ ipcMain.handle('session:start', (_e, { slug, role, cwd, cols, rows, initialComma
   // Some shells cd on startup (RVM/oh-my-zsh here), overriding the pty's cwd.
   // Once the shell settles at its first prompt, cd into the repo.
   // initialCommand (snapshot restore / orchestrator spawn) runs right after that cd.
-  if (isNew) scheduleInitialCd(proc, startDir, typeof initialCommand === 'string' ? initialCommand : null);
+  if (isNew) scheduleInitialCd(entry, startDir, typeof initialCommand === 'string' ? initialCommand : null);
 
   return { ptyId };
 });
@@ -618,6 +667,22 @@ ipcMain.on('session:write', (_e, { ptyId, data }) => {
     } catch {
       /* pty gone */
     }
+  }
+});
+
+// Run a shell command cleanly after the shell's initial cd/setup settles (or
+// immediately if already settled). Avoids racing with scheduleInitialCd on restore.
+ipcMain.on('session:runCommand', (_e, { ptyId, command }) => {
+  const entry = ptys.get(ptyId);
+  if (!entry || typeof command !== 'string' || !command.trim()) return;
+  if (!entry.initDone) {
+    entry.queuedCommands.push(command);
+    return;
+  }
+  try {
+    entry.proc.write(`${command}\r`);
+  } catch {
+    /* pty gone */
   }
 });
 

@@ -20,7 +20,7 @@ const PR_BATCH = 40;
 const READ_CHUNK = 4 * 1024 * 1024;
 const FINAL_PR_STATES = new Set(['MERGED', 'CLOSED']);
 
-function createWorkTracker({ configDir, registryDir, liveShells, send, env = process.env, log = console }) {
+function createWorkTracker({ configDir, registryDir, liveShells, send, onAgentsObserved = null, env = process.env, log = console }) {
   let config = { file: null, trackers: [], errors: [] };
   let tracked = new Map(); // slug -> { tickets: [key], prs: [url] }
   const transcripts = new Map(); // slug -> { file, offset, partial, pending }
@@ -95,6 +95,13 @@ function createWorkTracker({ configDir, registryDir, liveShells, send, env = pro
   function discoverTranscripts() {
     const shells = liveShells();
     const { agents: bySlug } = agents.discoverAgents(shells, registryDir);
+    if (onAgentsObserved) {
+      try {
+        onAgentsObserved(bySlug);
+      } catch {
+        /* best effort */
+      }
+    }
     const liveSlugs = new Set(shells.map((s) => s.slug));
     for (const slug of transcripts.keys()) if (!liveSlugs.has(slug)) transcripts.delete(slug);
     for (const [slug, agent] of Object.entries(bySlug)) {
